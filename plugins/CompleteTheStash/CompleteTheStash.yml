@@ -31,6 +31,10 @@ tasks:
     description: Create missing scenes for child tags under configured tags
     defaultArgs:
       mode: process_tags
+  - name: Clear StashDB Cache
+    description: Clear the local StashDB cache to force a full resync on next run
+    defaultArgs:
+      mode: clear_cache
 settings:
   missingStashAddress:
     displayName: StashDB - Missing Stash URL

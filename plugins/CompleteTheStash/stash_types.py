@@ -1,5 +1,5 @@
 """Type definitions for CompleteTheStash plugin."""
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 
 class StashId(TypedDict):
@@ -51,6 +51,7 @@ class Tag(TypedDict):
     """Tag data structure."""
     id: int
     name: str
+    stash_ids: NotRequired[list[StashId]]
 
 
 class ServerConnection(TypedDict, total=False):

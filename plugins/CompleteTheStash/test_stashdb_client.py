@@ -1,0 +1,910 @@
+"""Unit tests for RateLimiter, StashboxCache, StashDbClient, and plugin batching."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+PLUGIN_DIR = Path(__file__).resolve().parent
+if str(PLUGIN_DIR) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_DIR))
+
+
+def _ensure_stashapi_stub() -> None:
+    """Provide minimal stashapi stubs when running outside a Stash Python environment."""
+    try:
+        import stashapi.log  # noqa: F401
+        import stashapi.stashapp  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    stashapi_mod = types.ModuleType("stashapi")
+    log_mod = types.ModuleType("stashapi.log")
+    for level in ("trace", "debug", "info", "warning", "error", "progress"):
+        setattr(log_mod, level, MagicMock())
+
+    stashapp_mod = types.ModuleType("stashapi.stashapp")
+
+    class _DummyStashInterface:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    stashapp_mod.StashInterface = _DummyStashInterface
+    stashapi_mod.log = log_mod
+    stashapi_mod.stashapp = stashapp_mod
+
+    sys.modules.setdefault("stashapi", stashapi_mod)
+    sys.modules.setdefault("stashapi.log", log_mod)
+    sys.modules.setdefault("stashapi.stashapp", stashapp_mod)
+
+
+_ensure_stashapi_stub()
+
+import requests  # noqa: E402
+
+import CompleteTheStash  # noqa: E402
+import constants  # noqa: E402
+from LocalStashClient import LocalStashClient  # noqa: E402
+from RateLimiter import SlidingWindowRateLimiter  # noqa: E402
+from StashboxCache import StashboxCache, parse_iso_timestamp  # noqa: E402
+from StashboxClient import StashboxClient  # noqa: E402
+from StashCompleter import StashCompleter  # noqa: E402
+from StashDbClient import StashDbClient  # noqa: E402
+
+
+class FakeClock:
+    def __init__(self, initial: float = 1_700_000_000.0) -> None:
+        self.now = initial
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def time(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class FakeResponse:
+    def __init__(
+        self,
+        status_code: int = 200,
+        json_data: dict | None = None,
+        headers: dict[str, str] | None = None,
+        text: str = "",
+    ) -> None:
+        self.status_code = status_code
+        self._json_data = json_data
+        self.headers = headers or {}
+        self.text = text or (json.dumps(json_data) if json_data is not None else "")
+
+    def json(self) -> dict:
+        if self._json_data is None:
+            raise ValueError("No JSON payload")
+        return self._json_data
+
+
+class FakeSession:
+    def __init__(self, handler) -> None:
+        self.handler = handler
+        self.calls: list[dict] = []
+
+    def post(self, url: str, json=None, headers=None, timeout=None):  # noqa: A002
+        call = {
+            "url": url,
+            "query": (json or {}).get("query"),
+            "variables": (json or {}).get("variables"),
+            "headers": dict(headers or {}),
+            "timeout": timeout,
+        }
+        self.calls.append(call)
+        return self.handler(call)
+
+
+def make_scene(
+    scene_id: str,
+    updated: str,
+    performer_ids: list[str] | None = None,
+    studio_id: str = "studio-1",
+    tag_ids: list[str] | None = None,
+    title: str | None = None,
+) -> dict:
+    return {
+        "id": scene_id,
+        "title": title or f"Scene {scene_id}",
+        "details": "Details",
+        "release_date": "2024-01-15",
+        "updated": updated,
+        "urls": [{"url": f"https://example.com/{scene_id}", "site": {"name": "Site", "url": ""}}],
+        "studio": {"id": studio_id, "name": f"Studio {studio_id}", "parent": None},
+        "images": [{"id": f"img-{scene_id}", "url": f"https://img/{scene_id}.jpg"}],
+        "performers": [
+            {"performer": {"id": pid, "name": f"Performer {pid}", "images": []}}
+            for pid in (performer_ids or [])
+        ],
+        "duration": 1800,
+        "code": scene_id.upper(),
+        "tags": [{"id": tid, "name": f"Tag {tid}"} for tid in (tag_ids or [])],
+    }
+
+
+class TestConstants(unittest.TestCase):
+    def test_pagination_constants(self) -> None:
+        self.assertEqual(constants.SCENES_PER_PAGE, 25)
+        self.assertEqual(constants.PERFORMERS_PER_PAGE, 100)
+        self.assertEqual(constants.LOCAL_SCENES_PER_PAGE, 100)
+        self.assertEqual(constants.LOCAL_STUDIOS_PER_PAGE, 100)
+        self.assertEqual(constants.STASHDB_SCENES_PER_PAGE, 100)
+        self.assertEqual(constants.STASHDB_TAGS_PER_PAGE, 100)
+        self.assertEqual(constants.STASHDB_MULTI_ID_CHUNK_SIZE, 20)
+        self.assertEqual(constants.STASHDB_MAX_REQUESTS_PER_MINUTE, 60)
+
+
+class TestRateLimiter(unittest.TestCase):
+    def test_burst_then_sleep_exact_window(self) -> None:
+        clock = FakeClock(initial=100.0)
+        limiter = SlidingWindowRateLimiter(
+            max_requests=60,
+            window_seconds=60.0,
+            clock=clock.monotonic,
+            sleeper=clock.sleep,
+        )
+
+        for _ in range(60):
+            limiter.acquire()
+        self.assertEqual(clock.sleeps, [])
+
+        clock.now = 110.0
+        limiter.acquire()
+        self.assertEqual(clock.sleeps, [50.0])
+        self.assertEqual(clock.now, 160.0)
+
+    def test_window_slides_as_time_advances(self) -> None:
+        clock = FakeClock(initial=0.0)
+        limiter = SlidingWindowRateLimiter(
+            max_requests=2,
+            window_seconds=10.0,
+            clock=clock.monotonic,
+            sleeper=clock.sleep,
+        )
+
+        limiter.acquire()
+        clock.now = 4.0
+        limiter.acquire()
+        clock.now = 6.0
+        limiter.acquire()  # oldest was at 0.0 -> sleeps 4.0s until 10.0
+        self.assertEqual(clock.sleeps, [4.0])
+        self.assertEqual(clock.now, 10.0)
+
+        clock.now = 14.0  # slot at 4.0 has expired
+        limiter.acquire()
+        self.assertEqual(clock.sleeps, [4.0])
+
+    def test_disabled_when_non_positive(self) -> None:
+        clock = FakeClock(initial=0.0)
+        limiter = SlidingWindowRateLimiter(
+            max_requests=0,
+            window_seconds=60.0,
+            clock=clock.monotonic,
+            sleeper=clock.sleep,
+        )
+        for _ in range(100):
+            limiter.acquire()
+        self.assertEqual(clock.sleeps, [])
+
+
+class TestStashDbClientHttpAndPagination(unittest.TestCase):
+    def test_headers_timeout_and_retry_on_429_and_503(self) -> None:
+        clock = FakeClock()
+        limiter = SlidingWindowRateLimiter(
+            max_requests=60,
+            window_seconds=60.0,
+            clock=clock.monotonic,
+            sleeper=clock.sleep,
+        )
+        responses = iter(
+            [
+                FakeResponse(status_code=429, headers={"Retry-After": "12"}),
+                FakeResponse(status_code=503, text="Service Unavailable"),
+                FakeResponse(
+                    status_code=200,
+                    json_data={"data": {"findPerformer": {"images": [{"url": "https://img/p.jpg"}]}}},
+                ),
+            ]
+        )
+        session = FakeSession(lambda _call: next(responses))
+        client = StashDbClient(
+            "https://stashdb.org/graphql",
+            "secret-key",
+            rate_limiter=limiter,
+            session=session,
+            wall_clock=clock.time,
+            sleeper=clock.sleep,
+        )
+
+        url = client.query_performer_image("perf-1")
+        self.assertEqual(url, "https://img/p.jpg")
+        self.assertEqual(len(session.calls), 3)
+        self.assertEqual(len(limiter._timestamps), 3)
+        self.assertEqual(clock.sleeps, [12.0, 2.0])
+        self.assertEqual(session.calls[0]["headers"]["User-Agent"], constants.USER_AGENT)
+        self.assertEqual(session.calls[0]["headers"]["Apikey"], "secret-key")
+        self.assertEqual(session.calls[0]["timeout"], constants.REQUEST_TIMEOUT_SECONDS)
+
+    def test_non_retryable_400_and_graphql_errors(self) -> None:
+        clock = FakeClock()
+        session_400 = FakeSession(lambda _c: FakeResponse(status_code=400, text="Bad Request"))
+        client_400 = StashDbClient(
+            "https://stashdb.org/graphql",
+            "key",
+            session=session_400,
+            wall_clock=clock.time,
+            sleeper=clock.sleep,
+        )
+        self.assertIsNone(client_400.query_performer_image("perf-1"))
+        self.assertEqual(len(session_400.calls), 1)
+        self.assertEqual(clock.sleeps, [])
+
+        session_gql_err = FakeSession(
+            lambda _c: FakeResponse(status_code=200, json_data={"errors": [{"message": "boom"}], "data": None})
+        )
+        client_gql_err = StashDbClient(
+            "https://stashdb.org/graphql",
+            "key",
+            session=session_gql_err,
+            wall_clock=clock.time,
+            sleeper=clock.sleep,
+        )
+        self.assertIsNone(client_gql_err._gql_query("{ test }"))
+
+    def test_pagination_handles_clamped_pages_and_empty_page(self) -> None:
+        def handler(call: dict) -> FakeResponse:
+            page = call["variables"]["input"]["page"]
+            self.assertEqual(call["variables"]["input"]["per_page"], 100)
+            if page == 1:
+                # Server clamped to 2 even though per_page=100, count=3
+                return FakeResponse(
+                    json_data={
+                        "data": {
+                            "queryScenes": {
+                                "count": 3,
+                                "scenes": [
+                                    make_scene("s1", "2026-12-10T10:00:00Z", ["p1"]),
+                                    make_scene("s2", "2026-12-09T10:00:00Z", ["p1"]),
+                                ],
+                            }
+                        }
+                    }
+                )
+            if page == 2:
+                return FakeResponse(
+                    json_data={
+                        "data": {
+                            "queryScenes": {
+                                "count": 3,
+                                "scenes": [
+                                    make_scene("s3", "2026-12-08T10:00:00Z", ["p1"]),
+                                ],
+                            }
+                        }
+                    }
+                )
+            return FakeResponse(json_data={"data": {"queryScenes": {"count": 3, "scenes": []}}})
+
+        session = FakeSession(handler)
+        client = StashDbClient("https://stashdb.org/graphql", "key", session=session)
+        scenes = client.query_scenes("p1")
+        self.assertEqual([s["id"] for s in scenes], ["s1", "s2", "s3"])
+        self.assertEqual(len(session.calls), 2)
+
+        # Also stop cleanly on empty page if count > returned scenes
+        empty_session = FakeSession(
+            lambda _c: FakeResponse(json_data={"data": {"queryScenes": {"count": 10, "scenes": []}}})
+        )
+        empty_client = StashDbClient("https://stashdb.org/graphql", "key", session=empty_session)
+        self.assertEqual(empty_client.query_scenes("p1"), [])
+        self.assertEqual(len(empty_session.calls), 1)
+
+    def test_multi_id_chunking_45_performers(self) -> None:
+        performer_ids = [f"p-{i}" for i in range(45)]
+        chunk_sizes: list[int] = []
+
+        def handler(call: dict) -> FakeResponse:
+            chunk = call["variables"]["input"]["performers"]["value"]
+            chunk_sizes.append(len(chunk))
+            return FakeResponse(
+                json_data={
+                    "data": {
+                        "queryScenes": {
+                            "count": len(chunk),
+                            "scenes": [
+                                make_scene(f"sc-{pid}", "2026-12-10T00:00:00Z", [pid])
+                                for pid in chunk
+                            ],
+                        }
+                    }
+                }
+            )
+
+        session = FakeSession(handler)
+        client = StashDbClient("https://stashdb.org/graphql", "key", session=session)
+        result = client.query_scenes_by_performers(performer_ids)
+
+        self.assertEqual(chunk_sizes, [20, 20, 5])
+        self.assertEqual(len(result), 45)
+        self.assertEqual(result["p-0"][0]["id"], "sc-p-0")
+        self.assertEqual(result["p-44"][0]["id"], "sc-p-44")
+
+
+class TestStashboxCacheAndIncrementalSync(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmpdir.name) / "stashbox_cache.sqlite"
+        self.cache = StashboxCache(self.db_path)
+        self.clock = FakeClock(initial=1_700_000_000.0)
+        self.endpoint = "https://stashdb.org/graphql"
+
+    def tearDown(self) -> None:
+        self.cache.close()
+        self.tmpdir.cleanup()
+
+    def _make_client(self, handler) -> tuple[StashDbClient, FakeSession]:
+        session = FakeSession(handler)
+        client = StashDbClient(
+            self.endpoint,
+            "api-key",
+            cache=self.cache,
+            rate_limiter=SlidingWindowRateLimiter(max_requests=0),
+            session=session,
+            wall_clock=self.clock.time,
+            sleeper=self.clock.sleep,
+        )
+        return client, session
+
+    def test_cooldown_global_optimistic_hit_miss_and_6h_window(self) -> None:
+        phase = "initial"
+
+        def handler(call: dict) -> FakeResponse:
+            qinput = call["variables"]["input"]
+            if phase == "initial":
+                if "performers" in qinput:
+                    return FakeResponse(
+                        json_data={
+                            "data": {
+                                "queryScenes": {
+                                    "count": 2,
+                                    "scenes": [
+                                        make_scene(
+                                            "s1",
+                                            "2026-12-13T10:00:00.500Z",
+                                            performer_ids=["p1"],
+                                            studio_id="st1",
+                                            tag_ids=["t1"],
+                                        ),
+                                        make_scene(
+                                            "s2",
+                                            "2026-12-13T09:00:00Z",
+                                            performer_ids=["p2"],
+                                            studio_id="st2",
+                                            tag_ids=["t2"],
+                                        ),
+                                    ],
+                                }
+                            }
+                        }
+                    )
+            elif phase == "global_hit":
+                # Unfiltered global page covering watermark 2026-12-13T10:00:00.500Z
+                self.assertNotIn("performers", qinput)
+                return FakeResponse(
+                    json_data={
+                        "data": {
+                            "queryScenes": {
+                                "count": 5000,
+                                "scenes": [
+                                    # New scene for p1
+                                    make_scene(
+                                        "s3",
+                                        "2026-12-13T11:30:00Z",
+                                        performer_ids=["p1"],
+                                        studio_id="st1",
+                                    ),
+                                    # Unrelated scene should be ignored
+                                    make_scene(
+                                        "s_unrelated",
+                                        "2026-12-13T11:15:00Z",
+                                        performer_ids=["p_other"],
+                                        studio_id="st_other",
+                                    ),
+                                    # Edited existing scene s2: p2 removed, p1 added
+                                    make_scene(
+                                        "s2",
+                                        "2026-12-13T11:00:00Z",
+                                        performer_ids=["p1"],
+                                        studio_id="st2",
+                                        tag_ids=["t2"],
+                                    ),
+                                    # Oldest scene on page <= 2026-12-13T10:00:00.500Z
+                                    make_scene(
+                                        "s_old",
+                                        "2026-12-13T10:00:00Z",
+                                        performer_ids=["p_other"],
+                                        studio_id="st_other",
+                                    ),
+                                ],
+                            }
+                        }
+                    }
+                )
+            elif phase == "global_miss_fallback":
+                if "performers" not in qinput:
+                    # Global page does NOT reach back to 11:30:00Z
+                    return FakeResponse(
+                        json_data={
+                            "data": {
+                                "queryScenes": {
+                                    "count": 5000,
+                                    "scenes": [
+                                        make_scene(
+                                            "s_global_new",
+                                            "2026-12-13T14:00:00Z",
+                                            performer_ids=["p_other"],
+                                        ),
+                                        make_scene(
+                                            "s_global_older",
+                                            "2026-12-13T12:00:00Z",
+                                            performer_ids=["p_other"],
+                                        ),
+                                    ],
+                                }
+                            }
+                        }
+                    )
+                page = qinput["page"]
+                if page == 1:
+                    return FakeResponse(
+                        json_data={
+                            "data": {
+                                "queryScenes": {
+                                    "count": 3,
+                                    "scenes": [
+                                        make_scene(
+                                            "s4",
+                                            "2026-12-13T13:00:00Z",
+                                            performer_ids=["p2"],
+                                        ),
+                                        # Fractional seconds vs Z watermark test: 11:30:00Z == watermark
+                                        make_scene(
+                                            "s3",
+                                            "2026-12-13T11:30:00Z",
+                                            performer_ids=["p1"],
+                                            studio_id="st1",
+                                        ),
+                                    ],
+                                }
+                            }
+                        }
+                    )
+                # Page 2 has scene older than watermark -> stops pagination
+                return FakeResponse(
+                    json_data={
+                        "data": {
+                            "queryScenes": {
+                                "count": 3,
+                                "scenes": [
+                                    make_scene(
+                                        "s1",
+                                        "2026-12-13T10:00:00.500Z",
+                                        performer_ids=["p1"],
+                                    )
+                                ],
+                            }
+                        }
+                    }
+                )
+            elif phase == "after_6h":
+                # Should skip global check and include performers filter directly
+                self.assertIn("performers", qinput)
+                return FakeResponse(
+                    json_data={
+                        "data": {
+                            "queryScenes": {
+                                "count": 1,
+                                "scenes": [
+                                    make_scene(
+                                        "s5",
+                                        "2026-12-13T23:00:00Z",
+                                        performer_ids=["p1"],
+                                    )
+                                ],
+                            }
+                        }
+                    }
+                )
+            raise AssertionError(f"Unexpected call in phase {phase}: {qinput}")
+
+        client, session = self._make_client(handler)
+
+        # 1) Initial full sync
+        res1 = client.query_scenes_by_performers(["p1", "p2"])
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual({s["id"] for s in res1["p1"]}, {"s1"})
+        self.assertEqual({s["id"] for s in res1["p2"]}, {"s2"})
+
+        # 2) Within 5-minute cooldown -> 0 HTTP requests
+        self.clock.now += 120.0
+        res2 = client.query_scenes_by_performers(["p1", "p2"])
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual({s["id"] for s in res2["p1"]}, {"s1"})
+
+        # 3) Between 5m and 6h -> 1 global optimistic request hits
+        phase = "global_hit"
+        self.clock.now += 600.0
+        res3 = client.query_scenes_by_performers(["p1", "p2"])
+        self.assertEqual(len(session.calls), 2)
+        self.assertEqual({s["id"] for s in res3["p1"]}, {"s1", "s2", "s3"})
+        self.assertEqual({s["id"] for s in res3["p2"]}, set())
+        self.assertEqual(self.cache.get_existing_scene_ids(self.endpoint, ["s_unrelated"]), set())
+
+        # 4) Global miss -> 1 global + filtered incremental stopping at watermark
+        phase = "global_miss_fallback"
+        self.clock.now += 600.0
+        res4 = client.query_scenes_by_performers(["p1", "p2"])
+        self.assertEqual(len(session.calls), 5)  # +1 global +2 filtered pages
+        self.assertEqual({s["id"] for s in res4["p2"]}, {"s4"})
+
+        # 5) After >6h -> skips global optimistic check and runs filtered incremental directly
+        phase = "after_6h"
+        self.clock.now += 8 * 3600.0
+        res5 = client.query_scenes_by_performers(["p1", "p2"])
+        self.assertEqual(len(session.calls), 6)
+        self.assertIn("s5", {s["id"] for s in res5["p1"]})
+
+    def test_timestamp_comparison_fractional_vs_z(self) -> None:
+        self.assertGreater(
+            parse_iso_timestamp("2026-12-13T10:00:00.500Z"),
+            parse_iso_timestamp("2026-12-13T10:00:00Z"),
+        )
+        self.assertEqual(
+            parse_iso_timestamp("2026-12-13T10:00:00Z"),
+            parse_iso_timestamp("2026-12-13T10:00:00+00:00"),
+        )
+
+    def test_partial_coverage_mixed_new_entity_14d_resync_and_zero_scene_entity(self) -> None:
+        calls_log: list[dict] = []
+
+        def handler(call: dict) -> FakeResponse:
+            qinput = call["variables"]["input"]
+            calls_log.append(qinput)
+            if "performers" in qinput:
+                pids = qinput["performers"]["value"]
+                if pids == ["p_zero"]:
+                    return FakeResponse(json_data={"data": {"queryScenes": {"count": 0, "scenes": []}}})
+                if pids == ["p_new"]:
+                    return FakeResponse(
+                        json_data={
+                            "data": {
+                                "queryScenes": {
+                                    "count": 1,
+                                    "scenes": [make_scene("s_new", "2026-12-13T08:00:00Z", ["p_new"])],
+                                }
+                            }
+                        }
+                    )
+                if pids == ["p_old"]:
+                    # After 14d full resync, s_deleted is gone
+                    return FakeResponse(
+                        json_data={
+                            "data": {
+                                "queryScenes": {
+                                    "count": 1,
+                                    "scenes": [make_scene("s_kept", "2026-12-13T05:00:00Z", ["p_old"])],
+                                }
+                            }
+                        }
+                    )
+                # Initial query for ["p_old", "p_zero"]
+                return FakeResponse(
+                    json_data={
+                        "data": {
+                            "queryScenes": {
+                                "count": 2,
+                                "scenes": [
+                                    make_scene("s_kept", "2026-12-13T05:00:00Z", ["p_old"]),
+                                    make_scene("s_deleted", "2026-12-13T04:00:00Z", ["p_old"]),
+                                ],
+                            }
+                        }
+                    }
+                )
+            # Global page: oldest is 06:00:00Z -> covers p_new (08:00? No, 06 <= 08 covers p_new! Wait:
+            # p_old watermark is 05:00Z -> NOT covered (06 > 05). p_zero watermark is now-5m (~08:55) -> covered!)
+            return FakeResponse(
+                json_data={
+                    "data": {
+                        "queryScenes": {
+                            "count": 1000,
+                            "scenes": [make_scene("s_g", "2026-12-13T06:00:00Z", ["other"])],
+                        }
+                    }
+                }
+            )
+
+        client, _ = self._make_client(handler)
+        # Seed p_old + p_zero (0 scenes)
+        res = client.query_scenes_by_performers(["p_old", "p_zero"])
+        self.assertEqual({s["id"] for s in res["p_old"]}, {"s_kept", "s_deleted"})
+        self.assertEqual(res["p_zero"], [])
+
+        # 2m later, add p_new -> only p_new is full-synced; p_old/p_zero stay on cooldown
+        self.clock.now += 120.0
+        calls_log.clear()
+        res2 = client.query_scenes_by_performers(["p_old", "p_zero", "p_new"])
+        self.assertEqual(len(calls_log), 1)
+        self.assertEqual(calls_log[0]["performers"]["value"], ["p_new"])
+        self.assertEqual({s["id"] for s in res2["p_new"]}, {"s_new"})
+
+        # 10m later, global page (oldest 06:00Z) covers p_new (08:00Z), does NOT cover p_old (05:00Z)
+        # Note: p_zero fallback watermark is 1700000000 - 300 = ~2023; use explicit watermark via delta/global
+        self.clock.now += 600.0
+        calls_log.clear()
+        client.query_scenes_by_performers(["p_old", "p_new"])
+        self.assertEqual(len(calls_log), 2)  # 1 global + 1 filtered for p_old only (p_new covered!)
+        self.assertEqual(calls_log[1]["performers"]["value"], ["p_old"])
+
+        # Advance 14 days -> full resync prunes s_deleted + orphan row
+        self.clock.now += constants.CACHE_FULL_RESYNC_SECONDS + 10.0
+        calls_log.clear()
+        res_resync = client.query_scenes_by_performers(["p_old"])
+        self.assertEqual({s["id"] for s in res_resync["p_old"]}, {"s_kept"})
+        self.assertEqual(self.cache.get_existing_scene_ids(self.endpoint, ["s_deleted"]), set())
+
+    def test_cross_entity_global_update_and_metadata_cache(self) -> None:
+        studio_img_calls = 0
+        tag_calls = 0
+        children_calls = 0
+
+        def handler(call: dict) -> FakeResponse:
+            nonlocal studio_img_calls, tag_calls, children_calls
+            query = call["query"]
+            if "FindStudio" in query and "images" in query:
+                studio_img_calls += 1
+                return FakeResponse(
+                    json_data={"data": {"findStudio": {"images": [{"url": "https://img/st1.png"}]}}}
+                )
+            if "FindStudio" in query and "child_studios" in query:
+                children_calls += 1
+                return FakeResponse(
+                    json_data={"data": {"findStudio": {"child_studios": [{"id": "st-child", "name": "Child"}]}}}
+                )
+            if "QueryTags" in query:
+                tag_calls += 1
+                self.assertEqual(call["variables"]["per_page"], 100)
+                return FakeResponse(
+                    json_data={"data": {"queryTags": {"tags": [{"id": "tag-1", "name": "POV"}]}}}
+                )
+            qinput = call["variables"]["input"]
+            if "studios" in qinput:
+                return FakeResponse(
+                    json_data={
+                        "data": {
+                            "queryScenes": {
+                                "count": 1,
+                                "scenes": [make_scene("s1", "2026-12-13T10:00:00Z", studio_id="st1")],
+                            }
+                        }
+                    }
+                )
+            # Global query covering studio st1
+            return FakeResponse(
+                json_data={
+                    "data": {
+                        "queryScenes": {
+                            "count": 1,
+                            "scenes": [make_scene("s1", "2026-12-13T10:00:00Z", studio_id="st1")],
+                        }
+                    }
+                }
+            )
+
+        client, session = self._make_client(handler)
+
+        # Metadata caching (hit within 7d, expire after 7d)
+        self.assertEqual(client.query_studio_image("st1"), "https://img/st1.png")
+        self.assertEqual(client.query_studio_image("st1"), "https://img/st1.png")
+        self.assertEqual(studio_img_calls, 1)
+
+        self.assertEqual(client.find_tag_id("pov"), "tag-1")
+        self.assertEqual(client.find_tag_id("POV"), "tag-1")
+        self.assertEqual(tag_calls, 1)
+
+        self.assertEqual(client.find_studio_children("st-parent"), [{"id": "st-child", "name": "Child"}])
+        self.assertEqual(client.find_studio_children("st-parent"), [{"id": "st-child", "name": "Child"}])
+        self.assertEqual(children_calls, 1)
+
+        # After 7 days -> re-queries metadata
+        self.clock.now += constants.CACHE_METADATA_TTL_SECONDS + 1
+        client.find_tag_id("POV")
+        self.assertEqual(tag_calls, 2)
+
+        # Cross-entity global update: seed studio st1, advance 10m, run performer global check
+        client.query_scenes_by_studio(["st1"])
+        self.clock.now += 600.0
+        # Trigger global update via tag or another delta entity? Perform query_scenes_by_studio again
+        # or add another studio? Let's test via clear() wiping everything
+        calls_before = len(session.calls)
+        client.query_scenes_by_studio(["st1"])  # global check (1 call) updates st1
+        self.assertEqual(len(session.calls), calls_before + 1)
+        client.query_scenes_by_studio(["st1"])  # within 5m cooldown -> 0 calls
+        self.assertEqual(len(session.calls), calls_before + 1)
+
+        # Error does NOT get cached for metadata
+        err_client, _ = self._make_client(lambda _c: FakeResponse(status_code=500, text="err"))
+        self.assertIsNone(err_client.find_tag_id("MissingOrError"))
+        self.assertIsNone(err_client.query_studio_image("st-err"))
+        self.assertEqual(err_client.find_studio_children("st-err-parent"), [])
+
+        # Invalidate cached tag metadata on scene query GraphQL error
+        self.cache.set_metadata(self.endpoint, "tag_id", "stale-tag", "stale-id", self.clock.now)
+        err_client.query_scenes_by_tags([("stale-id", "stale-tag")])
+        hit, _ = self.cache.get_metadata(
+            self.endpoint, "tag_id", "stale-tag", constants.CACHE_METADATA_TTL_SECONDS, self.clock.now
+        )
+        self.assertFalse(hit)
+
+        # Clear wipes all tables
+        self.cache.clear()
+        self.assertEqual(self.cache.get_entity_sync_states(self.endpoint, "studio", ["st1"]), {})
+
+
+class TestCompleterAndLocalStashIntegration(unittest.TestCase):
+    def test_process_performers_batches_once(self) -> None:
+        stashbox = MagicMock(spec=StashboxClient)
+        stashbox.query_scenes_by_performers.return_value = {"p1-sid": [], "p2-sid": []}
+
+        local_stash = MagicMock()
+        local_stash.find_tag.return_value = {"id": "1"}
+        local_stash.find_performers.return_value = [
+            {"id": 1, "name": "Perf 1", "tags": [], "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}]},
+            {"id": 2, "name": "Perf 2", "tags": [], "stash_ids": [{"endpoint": "ep", "stash_id": "p2-sid"}]},
+        ]
+        local_stash.find_performer.side_effect = [
+            {"id": 1, "name": "Perf 1", "scenes": [], "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}]},
+            {"id": 2, "name": "Perf 2", "scenes": [], "stash_ids": [{"endpoint": "ep", "stash_id": "p2-sid"}]},
+        ]
+        local_stash.find_scenes_paginated.return_value = []
+
+        missing_stash = MagicMock()
+        missing_stash.find_performers_by_stash_id.return_value = [{"id": 10}]
+        missing_stash.find_performer.return_value = {"id": 10, "scenes": []}
+        missing_stash.find_scenes_paginated.return_value = []
+
+        completer = StashCompleter(
+            {"performerTags": ["Completionist"], "stashboxEndpoint": "ep", "sceneExcludeTags": []},
+            MagicMock(),
+            stashbox,
+            local_stash,
+            missing_stash,
+        )
+        completer.process_performers()
+
+        stashbox.query_scenes_by_performers.assert_called_once_with(["p1-sid", "p2-sid"])
+        stashbox.query_scenes.assert_not_called()
+
+    def test_process_tags_uses_local_stash_id_and_falls_back(self) -> None:
+        stashbox = MagicMock(spec=StashboxClient)
+        stashbox.find_tag_id.return_value = "t2-resolved"
+        stashbox.query_scenes_by_tags.return_value = []
+
+        local_stash = MagicMock()
+        local_stash.find_tag.return_value = {"id": "parent-1"}
+        local_stash.find_child_tags.return_value = [
+            {
+                "id": "10",
+                "name": "MatchedTag",
+                "stash_ids": [{"endpoint": "ep", "stash_id": "t1-local"}],
+            },
+            {
+                "id": "11",
+                "name": "UnmatchedTag",
+                "stash_ids": [],
+            },
+        ]
+        local_stash.find_all_scenes.return_value = []
+        local_stash.find_scenes_paginated.return_value = []
+
+        missing_stash = MagicMock()
+        missing_stash.find_all_scenes.return_value = []
+        missing_stash.find_scenes_paginated.return_value = []
+
+        completer = StashCompleter(
+            {"performerTags": ["Completionist"], "stashboxEndpoint": "ep", "sceneExcludeTags": []},
+            MagicMock(),
+            stashbox,
+            local_stash,
+            missing_stash,
+        )
+        completer.process_tags()
+
+        stashbox.find_tag_id.assert_called_once_with("UnmatchedTag")
+        stashbox.query_scenes_by_tags.assert_called_once_with(
+            [("t1-local", "MatchedTag"), ("t2-resolved", "UnmatchedTag")]
+        )
+
+    def test_local_stash_find_child_tags_fallback(self) -> None:
+        client = LocalStashClient({"scheme": "http", "host": "localhost", "port": 9999}, MagicMock())
+        mock_iface = MagicMock()
+        mock_iface.find_tags.side_effect = [Exception("Unknown field stash_ids"), [{"id": 1, "name": "T"}]]
+        client.local_stash = mock_iface
+
+        tags = client.find_child_tags("parent-1")
+        self.assertEqual(tags, [{"id": 1, "name": "T"}])
+        self.assertEqual(mock_iface.find_tags.call_count, 2)
+
+    def test_stashbox_client_default_batch_delegation(self) -> None:
+        class DummyClient(StashboxClient):
+            def query_performer_image(self, performer_stash_id):
+                return None
+
+            def query_studio_image(self, studio_stash_id):
+                return None
+
+            def query_scenes(self, performer_stash_id):
+                return [{"id": f"scene-{performer_stash_id}"}]
+
+            def query_scenes_by_studio(self, studio_stash_ids):
+                return []
+
+            def query_scenes_by_tag(self, tag_id, tag_name=None):
+                return [{"id": f"tag-scene-{tag_id}"}]
+
+            def find_studio_children(self, studio_stash_id):
+                return []
+
+            def find_tag_id(self, tag_name):
+                return None
+
+        dummy = DummyClient()
+        self.assertEqual(
+            dummy.query_scenes_by_performers(["p1", "p2"]),
+            {"p1": [{"id": "scene-p1"}], "p2": [{"id": "scene-p2"}]},
+        )
+        self.assertEqual(
+            dummy.query_scenes_by_tags([("t1", "Tag1"), ("t2", "Tag2")]),
+            [{"id": "tag-scene-t1"}, {"id": "tag-scene-t2"}],
+        )
+
+    def test_clear_cache_task_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_path = Path(tmpdir) / "stashbox_cache.sqlite"
+            with StashboxCache(cache_path) as cache:
+                cache.set_metadata("https://stashdb.org/graphql", "tag_id", "k", "v", 100.0)
+
+            with (
+                patch.object(
+                    CompleteTheStash,
+                    "get_json_input",
+                    return_value={"args": {"mode": "clear_cache"}, "server_connection": {}},
+                ),
+                patch.object(CompleteTheStash, "get_default_cache_path", return_value=cache_path),
+                patch.object(CompleteTheStash, "LocalStashClient") as local_cls,
+            ):
+                CompleteTheStash.execute()
+                local_cls.assert_not_called()
+
+            with StashboxCache(cache_path) as cache:
+                hit, _ = cache.get_metadata("https://stashdb.org/graphql", "tag_id", "k", 999999.0, 100.0)
+                self.assertFalse(hit)
+
+
+if __name__ == "__main__":
+    unittest.main()

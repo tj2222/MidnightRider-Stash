@@ -4,7 +4,7 @@ import copy
 import datetime
 from typing import TYPE_CHECKING, Any
 
-from constants import PERFORMERS_PER_PAGE, SCENES_PER_PAGE
+from constants import LOCAL_SCENES_PER_PAGE, PERFORMERS_PER_PAGE
 
 if TYPE_CHECKING:
     from LocalStashClient import LocalStashClient
@@ -253,15 +253,32 @@ class StashCompleter:
 
             missing_performers_by_stash_id[performer_stash_id] = missing_performer_id
 
+        performer_stash_ids = [
+            performer_stash_id
+            for local_performer in selected_local_performers_with_stash_ids
+            if (performer_stash_id := self._get_stash_id(local_performer))
+        ]
+        scenes_by_performer = self.stashbox_client.query_scenes_by_performers(
+            performer_stash_ids
+        )
+
         for local_performer in selected_local_performers_with_stash_ids:
+            performer_stash_id = self._get_stash_id(local_performer)
             self.process_performer(
-                local_performer["id"], missing_performers_by_stash_id
+                local_performer["id"],
+                missing_performers_by_stash_id,
+                stashbox_scenes=scenes_by_performer.get(performer_stash_id)
+                if performer_stash_id
+                else None,
             )
 
         self._cleanup_duplicate_missing_scenes()
 
     def process_performer(
-        self, local_performer_id: int, missing_performers_by_stash_id: dict[str, int]
+        self,
+        local_performer_id: int,
+        missing_performers_by_stash_id: dict[str, int],
+        stashbox_scenes: list | None = None,
     ):
         local_performer_details = self.local_stash_client.find_performer(
             local_performer_id
@@ -282,7 +299,8 @@ class StashCompleter:
         local_scenes = local_performer_details["scenes"]
         existing_missing_scenes = missing_performer_details["scenes"]
 
-        stashbox_scenes = self.stashbox_client.query_scenes(performer_stash_id)
+        if stashbox_scenes is None:
+            stashbox_scenes = self.stashbox_client.query_scenes(performer_stash_id)
         filtered_stashbox_scenes = self._filter_scenes_by_tags(stashbox_scenes)
 
         destroyed_scenes_stash_ids = self._destroy_obsolete_scenes(
@@ -424,14 +442,14 @@ class StashCompleter:
         local_scene_stash_ids: set[str] = set()
         page = 1
         while True:
-            local_scenes_batch = self.local_stash_client.find_scenes_paginated(page, SCENES_PER_PAGE)
+            local_scenes_batch = self.local_stash_client.find_scenes_paginated(page, LOCAL_SCENES_PER_PAGE)
             if not local_scenes_batch:
                 break
             for scene in local_scenes_batch:
                 stash_id = self._get_stash_id(scene)
                 if stash_id:
                     local_scene_stash_ids.add(stash_id)
-            if len(local_scenes_batch) < SCENES_PER_PAGE:
+            if len(local_scenes_batch) < LOCAL_SCENES_PER_PAGE:
                 break
             page += 1
 
@@ -441,7 +459,7 @@ class StashCompleter:
         destroyed_count = 0
         page = 1
         while True:
-            missing_scenes_batch = self.missing_stash_client.find_scenes_paginated(page, SCENES_PER_PAGE)
+            missing_scenes_batch = self.missing_stash_client.find_scenes_paginated(page, LOCAL_SCENES_PER_PAGE)
             if not missing_scenes_batch:
                 break
             for missing_scene in missing_scenes_batch:
@@ -450,7 +468,7 @@ class StashCompleter:
                     self.missing_stash_client.destroy_scene(missing_scene["id"])
                     self.logger.info(f"Destroyed missing scene: {missing_scene['title']} (ID: {missing_scene['id']})")
                     destroyed_count += 1
-            if len(missing_scenes_batch) < SCENES_PER_PAGE:
+            if len(missing_scenes_batch) < LOCAL_SCENES_PER_PAGE:
                 break
             page += 1
 
@@ -589,7 +607,8 @@ class StashCompleter:
             self.logger.warning("No valid tags found for tag selection.")
             return
 
-        all_stashbox_scenes = []
+        resolved_tags: list[tuple[str, str]] = []
+        seen_tag_ids: set[str] = set()
         for parent_tag_id in tag_ids:
             child_tags = self.local_stash_client.find_child_tags(parent_tag_id)
             if not child_tags:
@@ -598,17 +617,28 @@ class StashCompleter:
 
             for child_tag in child_tags:
                 tag_name = child_tag["name"]
-                self.logger.info(f"Tag '{tag_name}': Looking up on StashDB...")
-                stashbox_tag_id = self.stashbox_client.find_tag_id(tag_name)
-                if not stashbox_tag_id:
-                    self.logger.warning(f"Tag '{tag_name}' not found on StashDB. Skipping...")
-                    continue
+                stashbox_tag_id = self._get_stash_id(child_tag)
+                if stashbox_tag_id:
+                    self.logger.debug(
+                        f"Tag '{tag_name}': Using local stash_id {stashbox_tag_id}."
+                    )
+                else:
+                    self.logger.info(f"Tag '{tag_name}': Looking up on StashDB...")
+                    stashbox_tag_id = self.stashbox_client.find_tag_id(tag_name)
+                    if not stashbox_tag_id:
+                        self.logger.warning(f"Tag '{tag_name}' not found on StashDB. Skipping...")
+                        continue
 
-                self.logger.info(f"Tag '{tag_name}': Querying scenes...")
-                scenes = self.stashbox_client.query_scenes_by_tag(stashbox_tag_id, tag_name)
-                self.logger.info(f"Tag '{tag_name}': Found {len(scenes)} scenes.")
-                all_stashbox_scenes.extend(scenes)
+                if stashbox_tag_id not in seen_tag_ids:
+                    seen_tag_ids.add(stashbox_tag_id)
+                    resolved_tags.append((stashbox_tag_id, tag_name))
 
+        if not resolved_tags:
+            self.logger.info("No tags with valid Stashbox IDs found.")
+            return
+
+        self.logger.info(f"Querying scenes for {len(resolved_tags)} tag(s)...")
+        all_stashbox_scenes = self.stashbox_client.query_scenes_by_tags(resolved_tags)
         all_stashbox_scenes = self._deduplicate_scenes(all_stashbox_scenes)
         self.logger.info(f"Found {len(all_stashbox_scenes)} unique scenes from StashDB.")
 

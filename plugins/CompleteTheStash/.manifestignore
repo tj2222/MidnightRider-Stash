@@ -4,3 +4,6 @@
 .gitignore
 fakeInput.py
 test_stash_e2e.py
+test_stashdb_client.py
+.cache
+.cache/*

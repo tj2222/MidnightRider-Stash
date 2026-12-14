@@ -5,7 +5,7 @@ from typing import Any
 import requests
 from stashapi.stashapp import StashInterface
 
-from constants import DEFAULT_IMAGE_FORMAT
+from constants import DEFAULT_IMAGE_FORMAT, LOCAL_STUDIOS_PER_PAGE
 from graphql_queries import PERFORMER_FRAGMENT, SCENE_FRAGMENT
 from stash_types import Performer, Scene, ServerConnection, Tag
 
@@ -97,20 +97,27 @@ class LocalStashClient:
                 },
                 {
                     "page": page,
-                    "per_page": 25,
+                    "per_page": LOCAL_STUDIOS_PER_PAGE,
                 },
                 fragment="id name stash_ids { stash_id endpoint }",
             )
             studios.extend(result)
-            if len(result) < 25:
+            if len(result) < LOCAL_STUDIOS_PER_PAGE:
                 break
             page += 1
         return studios
 
     def find_child_tags(self, parent_tag_id: str):
-        return self.local_stash.find_tags(
-            {
-                "parents": {"value": [parent_tag_id], "modifier": "INCLUDES", "depth": 0},
-            },
-            fragment="id name",
-        )
+        tag_filter = {
+            "parents": {"value": [parent_tag_id], "modifier": "INCLUDES", "depth": 0},
+        }
+        try:
+            return self.local_stash.find_tags(
+                tag_filter,
+                fragment="id name stash_ids { stash_id endpoint }",
+            )
+        except Exception as exc:
+            self.logger.warning(
+                f"Failed to query child tag stash_ids ({exc}); falling back to id/name only."
+            )
+            return self.local_stash.find_tags(tag_filter, fragment="id name")

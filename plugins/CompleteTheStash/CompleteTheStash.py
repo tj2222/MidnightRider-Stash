@@ -9,6 +9,7 @@ import stashapi.log as logger
 from constants import STASHDB_ENDPOINT, TPDB_ENDPOINT
 from LocalStashClient import LocalStashClient
 from MissingStashClient import MissingStashClient
+from StashboxCache import StashboxCache, get_default_cache_path
 from StashCompleter import StashCompleter
 from StashDbClient import StashDbClient
 from TpdbClient import TpdbClient
@@ -220,6 +221,12 @@ def execute():
     json_input = get_json_input()
     logger.debug(f"Input: {json_input}")
 
+    if json_input.get("args", {}).get("mode") == "clear_cache":
+        with StashboxCache(get_default_cache_path()) as cache:
+            cache.clear()
+        logger.info("Cleared StashDB cache.")
+        return
+
     local_stash_client = LocalStashClient(json_input["server_connection"], logger)
     local_configuration = local_stash_client.get_configuration()
     logger.debug(f"Local configuration: {local_configuration}")
@@ -243,25 +250,26 @@ def execute():
         stashbox_config = get_matching_stashbox_config(
             local_configuration, complete_the_stash_config.stashdb_scene_source
         )
-        stashbox_client = StashDbClient(
-            stashbox_config["endpoint"],
-            stashbox_config["api_key"],
-        )
-
         config = {
             "performerTags": complete_the_stash_config.performer_tags,
             "stashboxEndpoint": complete_the_stash_config.stashdb_scene_source.stashbox_endpoint,
             "sceneExcludeTags": complete_the_stash_config.scene_exclude_tags,
             "enableSceneHooks": complete_the_stash_config.enable_scene_hooks,
         }
-        stash_completer = StashCompleter(
-            config,
-            logger,
-            stashbox_client,
-            local_stash_client,
-            missing_stash_client,
-        )
-        process_input(json_input, stash_completer)
+        with StashboxCache(get_default_cache_path()) as stashbox_cache:
+            stashbox_client = StashDbClient(
+                stashbox_config["endpoint"],
+                stashbox_config["api_key"],
+                cache=stashbox_cache,
+            )
+            stash_completer = StashCompleter(
+                config,
+                logger,
+                stashbox_client,
+                local_stash_client,
+                missing_stash_client,
+            )
+            process_input(json_input, stash_completer)
 
     # TPDB
     if complete_the_stash_config.tpdb_scene_source:
