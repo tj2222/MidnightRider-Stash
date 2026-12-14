@@ -2,7 +2,7 @@ from typing import Any
 
 from stashapi.stashapp import StashInterface
 
-from graphql_queries import PERFORMER_FRAGMENT, SCENE_FRAGMENT
+from graphql_queries import PERFORMER_FRAGMENT, SCENE_FRAGMENT, SCENE_PROVENANCE_FRAGMENT
 from stash_types import Performer, Scene, Studio, Tag
 
 
@@ -33,6 +33,9 @@ class MissingStashClient:
 
     def create_scene(self, scene_data: dict[str, Any]) -> Scene | None:
         return self.missing_stash.create_scene(scene_data)
+
+    def update_scene(self, scene_data: dict[str, Any]) -> Scene | None:
+        return self.missing_stash.update_scene(scene_data)
 
     def destroy_scene(self, scene_id: int) -> None:
         scene = self.missing_stash.find_scene(scene_id, fragment="id")
@@ -79,6 +82,9 @@ class MissingStashClient:
 
     def find_all_scenes(self) -> list[Scene]:
         return self.missing_stash.find_scenes(fragment=SCENE_FRAGMENT)
+
+    def find_all_scenes_with_provenance(self) -> list[Scene]:
+        return self.missing_stash.find_scenes(fragment=SCENE_PROVENANCE_FRAGMENT)
 
     def find_scenes_paginated(self, page: int, per_page: int) -> list[Scene]:
         """Find scenes with pagination support."""

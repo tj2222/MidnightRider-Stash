@@ -33,6 +33,7 @@ class CompleteTheStashConfiguration:
     stashdb_scene_source: MissingSceneSource
     tpdb_scene_source: MissingSceneSource
     enable_scene_hooks: bool
+    enable_scene_provenance: bool = True
 
 
 def parse_url(url):
@@ -163,12 +164,17 @@ def get_complete_the_stash_config(local_configuration) -> CompleteTheStashConfig
     performer_tags = [tag.strip() for tag in complete_the_stash_config.get("performerTags").split(",")]
     scene_exclude_tags = [tag.strip() for tag in complete_the_stash_config.get("sceneExcludeTags", "").split(",")]
 
+    enable_scene_provenance = complete_the_stash_config.get("enableSceneProvenance")
+    if enable_scene_provenance is None:
+        enable_scene_provenance = True
+
     return CompleteTheStashConfiguration(
         performer_tags=performer_tags,
         scene_exclude_tags=scene_exclude_tags,
         stashdb_scene_source=stash_db_configuration,
         tpdb_scene_source=tpdb_configuration,
         enable_scene_hooks=complete_the_stash_config.get("enableSceneHooks", False),
+        enable_scene_provenance=bool(enable_scene_provenance),
     )
 
 
@@ -255,6 +261,7 @@ def execute():
             "stashboxEndpoint": complete_the_stash_config.stashdb_scene_source.stashbox_endpoint,
             "sceneExcludeTags": complete_the_stash_config.scene_exclude_tags,
             "enableSceneHooks": complete_the_stash_config.enable_scene_hooks,
+            "enableSceneProvenance": complete_the_stash_config.enable_scene_provenance,
         }
         with StashboxCache(get_default_cache_path()) as stashbox_cache:
             stashbox_client = StashDbClient(
@@ -293,6 +300,7 @@ def execute():
             "stashboxEndpoint": complete_the_stash_config.tpdb_scene_source.stashbox_endpoint,
             "sceneExcludeTags": complete_the_stash_config.scene_exclude_tags,
             "enableSceneHooks": complete_the_stash_config.enable_scene_hooks,
+            "enableSceneProvenance": complete_the_stash_config.enable_scene_provenance,
         }
         stash_completer = StashCompleter(
             config,

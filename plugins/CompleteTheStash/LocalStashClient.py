@@ -99,7 +99,7 @@ class LocalStashClient:
                     "page": page,
                     "per_page": LOCAL_STUDIOS_PER_PAGE,
                 },
-                fragment="id name stash_ids { stash_id endpoint }",
+                fragment="id name stash_ids { stash_id endpoint } tags { id name }",
             )
             studios.extend(result)
             self.logger.debug(

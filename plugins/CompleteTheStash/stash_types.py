@@ -21,6 +21,8 @@ class Scene(TypedDict, total=False):
     cover_image: str | None
     date: str | None
     code: str | None
+    tags: list[dict[str, Any]]
+    custom_fields: dict[str, Any]
 
 
 class Performer(TypedDict, total=False):

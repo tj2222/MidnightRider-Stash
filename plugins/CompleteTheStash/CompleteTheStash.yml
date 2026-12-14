@@ -64,3 +64,7 @@ settings:
     displayName: Enable scene hooks
     description: Enable the scene hooks. This will remove missing scenes from the missing Stash instances automatically when scenes are created or updated in the local Stash instance. Note that this will significantly decrease performance as every scene update will trigger a hook which takes a couple of seconds.
     type: BOOLEAN
+  enableSceneProvenance:
+    displayName: Record scene provenance
+    description: Record why each missing scene exists (via cts_performer/cts_studio/cts_tag tags, custom fields, and a prepended description header). Defaults to enabled when unset.
+    type: BOOLEAN

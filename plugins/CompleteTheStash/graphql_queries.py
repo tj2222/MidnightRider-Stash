@@ -21,6 +21,22 @@ scenes {
 # Scene fragment for finding scenes by stash_id
 SCENE_FRAGMENT = "id title stash_ids { stash_id endpoint }"
 
+# Scene fragment including fields required for provenance sync
+SCENE_PROVENANCE_FRAGMENT = """
+id
+title
+details
+stash_ids {
+    stash_id
+    endpoint
+}
+tags {
+    id
+    name
+}
+custom_fields
+"""
+
 # StashDB Queries
 FIND_PERFORMER_QUERY = """
 query FindPerformer($id: ID!) {
