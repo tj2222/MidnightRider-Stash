@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _SQLITE_PARAM_CHUNK = 500
 
 
@@ -86,7 +86,7 @@ class StashboxCache:
         current_version = self._conn.execute("PRAGMA user_version").fetchone()[0]
         if current_version != SCHEMA_VERSION:
             with self._conn:
-                if current_version != 0:
+                if current_version not in (0, 1):
                     for table in ("scene_entities", "scenes", "entity_sync", "metadata_cache"):
                         self._conn.execute(f"DROP TABLE IF EXISTS {table}")
                 self._conn.execute(
@@ -117,10 +117,11 @@ class StashboxCache:
                     ON scene_entities (endpoint, entity_type, entity_id)
                     """
                 )
+                self._conn.execute("DROP INDEX IF EXISTS idx_scene_entities_scene")
                 self._conn.execute(
                     """
-                    CREATE INDEX IF NOT EXISTS idx_scene_entities_scene
-                    ON scene_entities (endpoint, scene_id)
+                    CREATE INDEX IF NOT EXISTS idx_scene_entities_scene_cov
+                    ON scene_entities (endpoint, scene_id, entity_type, entity_id)
                     """
                 )
                 self._conn.execute(
@@ -219,32 +220,50 @@ class StashboxCache:
         return existing
 
     def _upsert_scenes_tx(self, endpoint: str, scenes: list[dict[str, Any]]) -> None:
+        scene_rows: list[tuple[str, str, str, str]] = []
+        scene_ids: list[str] = []
+        entity_rows: list[tuple[str, str, str, str]] = []
+        seen_scene_ids: set[str] = set()
+
         for scene in scenes:
             scene_id = scene.get("id")
-            if not scene_id:
+            if not scene_id or scene_id in seen_scene_ids:
                 continue
+            seen_scene_ids.add(scene_id)
             updated_at = scene.get("updated") or ""
             data_json = json.dumps(scene, separators=(",", ":"))
+            scene_rows.append((endpoint, scene_id, updated_at, data_json))
+            scene_ids.append(scene_id)
+            for etype, eid in _extract_scene_entities(scene):
+                entity_rows.append((endpoint, etype, eid, scene_id))
+
+        if not scene_rows:
+            return
+
+        self._conn.executemany(
+            """
+            INSERT OR REPLACE INTO scenes (endpoint, scene_id, updated_at, data_json)
+            VALUES (?, ?, ?, ?)
+            """,
+            scene_rows,
+        )
+        for chunk in _chunked(scene_ids):
+            placeholders = ",".join("?" for _ in chunk)
             self._conn.execute(
+                f"""
+                DELETE FROM scene_entities
+                WHERE endpoint = ? AND scene_id IN ({placeholders})
+                """,
+                [endpoint, *chunk],
+            )
+        if entity_rows:
+            self._conn.executemany(
                 """
-                INSERT OR REPLACE INTO scenes (endpoint, scene_id, updated_at, data_json)
+                INSERT OR IGNORE INTO scene_entities (endpoint, entity_type, entity_id, scene_id)
                 VALUES (?, ?, ?, ?)
                 """,
-                (endpoint, scene_id, updated_at, data_json),
+                entity_rows,
             )
-            self._conn.execute(
-                "DELETE FROM scene_entities WHERE endpoint = ? AND scene_id = ?",
-                (endpoint, scene_id),
-            )
-            entity_pairs = _extract_scene_entities(scene)
-            if entity_pairs:
-                self._conn.executemany(
-                    """
-                    INSERT OR IGNORE INTO scene_entities (endpoint, entity_type, entity_id, scene_id)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    [(endpoint, etype, eid, scene_id) for etype, eid in entity_pairs],
-                )
 
     def replace_entities_scenes(
         self,
@@ -261,8 +280,18 @@ class StashboxCache:
             return
 
         with self._conn:
+            old_scene_ids: set[str] = set()
             for chunk in _chunked(unique_ids):
                 placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT DISTINCT scene_id
+                    FROM scene_entities
+                    WHERE endpoint = ? AND entity_type = ? AND entity_id IN ({placeholders})
+                    """,
+                    [endpoint, entity_type, *chunk],
+                ).fetchall()
+                old_scene_ids.update(row["scene_id"] for row in rows)
                 self._conn.execute(
                     f"""
                     DELETE FROM scene_entities
@@ -270,7 +299,6 @@ class StashboxCache:
                     """,
                     [endpoint, entity_type, *chunk],
                 )
-            self._upsert_scenes_tx(endpoint, scenes)
             self._conn.executemany(
                 """
                 INSERT OR REPLACE INTO entity_sync
@@ -279,35 +307,43 @@ class StashboxCache:
                 """,
                 [(endpoint, entity_type, eid, synced_up_to, now, now) for eid in unique_ids],
             )
-            self._conn.execute(
-                """
-                DELETE FROM scenes
-                WHERE endpoint = ?
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM scene_entities se
-                      JOIN entity_sync es
-                        ON es.endpoint = se.endpoint
-                       AND es.entity_type = se.entity_type
-                       AND es.entity_id = se.entity_id
-                      WHERE se.endpoint = scenes.endpoint
-                        AND se.scene_id = scenes.scene_id
-                  )
-                """,
-                (endpoint,),
-            )
-            self._conn.execute(
-                """
-                DELETE FROM scene_entities
-                WHERE endpoint = ?
-                  AND NOT EXISTS (
-                      SELECT 1 FROM scenes s
-                      WHERE s.endpoint = scene_entities.endpoint
-                        AND s.scene_id = scene_entities.scene_id
-                  )
-                """,
-                (endpoint,),
-            )
+            self._upsert_scenes_tx(endpoint, scenes)
+
+            new_scene_ids = {s["id"] for s in scenes if s.get("id")}
+            candidate_orphans = list(old_scene_ids - new_scene_ids)
+            for chunk in _chunked(candidate_orphans):
+                placeholders = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    f"""
+                    DELETE FROM scenes
+                    WHERE endpoint = ?
+                      AND scene_id IN ({placeholders})
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM scene_entities se
+                          JOIN entity_sync es
+                            ON es.endpoint = se.endpoint
+                           AND es.entity_type = se.entity_type
+                           AND es.entity_id = se.entity_id
+                          WHERE se.endpoint = scenes.endpoint
+                            AND se.scene_id = scenes.scene_id
+                      )
+                    """,
+                    [endpoint, *chunk],
+                )
+                self._conn.execute(
+                    f"""
+                    DELETE FROM scene_entities
+                    WHERE endpoint = ?
+                      AND scene_id IN ({placeholders})
+                      AND NOT EXISTS (
+                          SELECT 1 FROM scenes s
+                          WHERE s.endpoint = scene_entities.endpoint
+                            AND s.scene_id = scene_entities.scene_id
+                      )
+                    """,
+                    [endpoint, *chunk],
+                )
 
     def apply_delta_scenes(
         self,

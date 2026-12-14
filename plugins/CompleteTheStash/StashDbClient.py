@@ -457,6 +457,7 @@ class StashDbClient(StashboxClient):
             watermark = _max_updated_timestamp(chunk_scenes) or (
                 datetime.fromtimestamp(now, tz=UTC) - timedelta(minutes=5)
             ).isoformat()
+            logger.debug(f"StashDB {context}: saving {len(chunk_scenes)} scene(s) to cache...")
             self._cache.replace_entities_scenes(
                 self.endpoint, entity_type, chunk, chunk_scenes, watermark, now
             )

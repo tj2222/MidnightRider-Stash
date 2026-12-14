@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 import tempfile
 import types
@@ -1035,6 +1036,106 @@ class TestProgressAndDebugLogging(unittest.TestCase):
         self.assertTrue(any("Duplicate cleanup complete:" in m for m in info_msgs))
         self.assertTrue(any("Checking performer 1/2:" in m for m in debug_msgs))
         self.assertTrue(any("Processing missing scene 1/2:" in m for m in debug_msgs))
+
+    def test_v1_to_v2_non_destructive_migration_and_covering_index_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "legacy_v1.sqlite"
+            scene = make_scene("s-v1", "2026-12-13T10:00:00Z", performer_ids=["p1"], studio_id="st1")
+
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE scenes (
+                    endpoint TEXT NOT NULL,
+                    scene_id TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    data_json TEXT NOT NULL,
+                    PRIMARY KEY (endpoint, scene_id)
+                );
+                CREATE TABLE scene_entities (
+                    endpoint TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    scene_id TEXT NOT NULL,
+                    PRIMARY KEY (endpoint, entity_type, entity_id, scene_id)
+                );
+                CREATE INDEX idx_scene_entities_lookup ON scene_entities (endpoint, entity_type, entity_id);
+                CREATE INDEX idx_scene_entities_scene ON scene_entities (endpoint, scene_id);
+                CREATE TABLE entity_sync (
+                    endpoint TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    synced_up_to TEXT NOT NULL,
+                    checked_at REAL NOT NULL,
+                    full_synced_at REAL NOT NULL,
+                    PRIMARY KEY (endpoint, entity_type, entity_id)
+                );
+                CREATE TABLE metadata_cache (
+                    endpoint TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    cache_key TEXT NOT NULL,
+                    value_json TEXT NOT NULL,
+                    cached_at REAL NOT NULL,
+                    PRIMARY KEY (endpoint, category, cache_key)
+                );
+                PRAGMA user_version = 1;
+                """
+            )
+            conn.execute(
+                "INSERT INTO scenes VALUES (?, ?, ?, ?)",
+                ("https://stashdb.org/graphql", "s-v1", "2026-12-13T10:00:00Z", json.dumps(scene)),
+            )
+            conn.execute(
+                "INSERT INTO scene_entities VALUES (?, ?, ?, ?)",
+                ("https://stashdb.org/graphql", "studio", "st1", "s-v1"),
+            )
+            conn.execute(
+                "INSERT INTO entity_sync VALUES (?, ?, ?, ?, ?, ?)",
+                ("https://stashdb.org/graphql", "studio", "st1", "2026-12-13T10:00:00Z", 100.0, 100.0),
+            )
+            conn.commit()
+            conn.close()
+
+            with StashboxCache(db_path) as cache:
+                version = cache._conn.execute("PRAGMA user_version").fetchone()[0]
+                self.assertEqual(version, 2)
+
+                indexes = {
+                    row[0]
+                    for row in cache._conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'index'"
+                    ).fetchall()
+                }
+                self.assertIn("idx_scene_entities_scene_cov", indexes)
+                self.assertNotIn("idx_scene_entities_scene", indexes)
+
+                scenes = cache.get_scenes_for_entities("https://stashdb.org/graphql", "studio", ["st1"])
+                self.assertEqual([s["id"] for s in scenes["st1"]], ["s-v1"])
+                states = cache.get_entity_sync_states("https://stashdb.org/graphql", "studio", ["st1"])
+                self.assertIn("st1", states)
+
+                plan_rows = cache._conn.execute(
+                    """
+                    EXPLAIN QUERY PLAN
+                    DELETE FROM scenes
+                    WHERE endpoint = ?
+                      AND scene_id IN (?)
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM scene_entities se
+                          JOIN entity_sync es
+                            ON es.endpoint = se.endpoint
+                           AND es.entity_type = se.entity_type
+                           AND es.entity_id = se.entity_id
+                          WHERE se.endpoint = scenes.endpoint
+                            AND se.scene_id = scenes.scene_id
+                      )
+                    """,
+                    ("https://stashdb.org/graphql", "s-v1"),
+                ).fetchall()
+                plan_details = " | ".join(row["detail"] for row in plan_rows)
+                self.assertIn("idx_scene_entities_scene_cov", plan_details)
+                self.assertIn("endpoint=? AND scene_id=?", plan_details)
 
 
 if __name__ == "__main__":
