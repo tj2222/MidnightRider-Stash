@@ -46,12 +46,13 @@ _ensure_stashapi_stub()
 
 import CompleteTheStash  # noqa: E402
 from constants import LOCAL_SCENES_PER_PAGE  # noqa: E402
-from graphql_queries import MISSING_PERFORMER_FRAGMENT  # noqa: E402
+from graphql_queries import MISSING_PERFORMER_FRAGMENT, SCENE_LOOKUP_FRAGMENT  # noqa: E402
 from LocalStashClient import LocalStashClient  # noqa: E402
 from MissingStashClient import MissingStashClient  # noqa: E402
 from SceneProvenance import has_other_source_provenance  # noqa: E402
 from StashboxClient import StashboxClient  # noqa: E402
 from StashCompleter import StashCompleter  # noqa: E402
+from StashDbClient import StashDbClient  # noqa: E402
 
 
 class TestStudioNullGuard(unittest.TestCase):
@@ -736,6 +737,230 @@ class TestTagStashIdsAssignment(unittest.TestCase):
                 ),
             ],
         )
+
+
+class TestBulkPerformersProgressAndLogging(unittest.TestCase):
+    def test_missing_stash_client_find_scenes_by_stash_id_uses_lookup_fragment(self) -> None:
+        client = MissingStashClient("http", "localhost", 9998, "k", "ep", MagicMock())
+        mock_iface = MagicMock()
+        mock_iface.find_scenes.return_value = []
+        client.missing_stash = mock_iface
+
+        client.find_scenes_by_stash_id("sc-1")
+        mock_iface.find_scenes.assert_called_once_with(
+            {
+                "stash_id_endpoint": {
+                    "stash_id": "sc-1",
+                    "endpoint": "ep",
+                    "modifier": "EQUALS",
+                }
+            },
+            fragment=SCENE_LOOKUP_FRAGMENT,
+        )
+
+    def test_process_performers_is_bulkified_deduplicates_and_uses_targeted_lookups(self) -> None:
+        stashbox = MagicMock(spec=StashboxClient)
+        shared_new = {
+            "id": "sc-new-shared",
+            "title": "Shared Missing Scene",
+            "code": "",
+            "details": "Plot",
+            "release_date": "2025-02-01",
+            "urls": [],
+            "studio": None,
+            "images": [],
+            "tags": [],
+            "performers": [
+                {"performer": {"id": "p1-sid", "name": "Alice"}},
+                {"performer": {"id": "p2-sid", "name": "Bob"}},
+            ],
+        }
+        already_missing = {
+            "id": "sc-already-missing",
+            "title": "Already Missing",
+            "code": "",
+            "details": "",
+            "release_date": None,
+            "urls": [],
+            "studio": None,
+            "images": [],
+            "tags": [],
+            "performers": [],
+        }
+        owned_locally = {
+            "id": "sc-owned-local",
+            "title": "Owned Locally",
+            "code": "",
+            "details": "",
+            "release_date": None,
+            "urls": [],
+            "studio": None,
+            "images": [],
+            "tags": [],
+            "performers": [],
+        }
+        stashbox.query_scenes_by_performers.return_value = {
+            "p1-sid": [shared_new, already_missing],
+            "p2-sid": [shared_new, owned_locally],
+        }
+
+        local_stash = MagicMock()
+        local_stash.find_tag.return_value = {"id": "t1", "name": "Completionist"}
+        local_stash.find_performers.return_value = [
+            {
+                "id": 1,
+                "name": "Alice",
+                "tags": [{"name": "Completionist"}],
+                "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}],
+            },
+            {
+                "id": 2,
+                "name": "Bob",
+                "tags": [{"name": "Completionist"}],
+                "stash_ids": [{"endpoint": "ep", "stash_id": "p2-sid"}],
+            },
+        ]
+        local_stash.find_scenes_by_stash_ids.return_value = [
+            {"id": 888, "stash_ids": [{"endpoint": "ep", "stash_id": "sc-owned-local"}]}
+        ]
+        local_stash.find_scenes_updated_paginated.return_value = []
+
+        missing_stash = MagicMock()
+        missing_stash.address = "http://missing:9998"
+        missing_stash.get_or_create_tag.return_value = {"id": 901, "name": "cts_performer"}
+        missing_stash.find_performers_by_stash_ids.return_value = [
+            {"id": 10, "updated_at": "2026-12-14T00:00:00Z", "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}]},
+            {"id": 20, "updated_at": "2026-12-14T00:00:00Z", "stash_ids": [{"endpoint": "ep", "stash_id": "p2-sid"}]},
+        ]
+        missing_stash.find_all_scenes_with_provenance.return_value = [
+            {
+                "id": 500,
+                "title": "Already Missing",
+                "details": "[CompleteTheStash]\nPerformer: Alice [Completionist]\n---\n",
+                "stash_ids": [{"endpoint": "ep", "stash_id": "sc-already-missing"}],
+                "tags": [{"id": 901, "name": "cts_performer"}],
+                "custom_fields": {"cts_performer": "Alice [Completionist]"},
+            }
+        ]
+        missing_stash.create_scene.return_value = {"id": 999}
+        missing_stash.find_scenes_paginated.return_value = []
+
+        completer = StashCompleter(
+            {"performerTags": ["Completionist"], "stashboxEndpoint": "ep", "sceneExcludeTags": []},
+            MagicMock(),
+            stashbox,
+            local_stash,
+            missing_stash,
+        )
+        completer.process_performers()
+
+        local_stash.find_performer.assert_not_called()
+        missing_stash.find_performer.assert_not_called()
+        missing_stash.find_scenes_by_stash_id.assert_not_called()
+        missing_stash.create_scene.assert_called_once()
+        self.assertEqual(missing_stash.create_scene.call_args.args[0]["title"], "Shared Missing Scene")
+        local_stash.find_scenes_by_stash_ids.assert_called_once_with(
+            "ep", ["sc-new-shared", "sc-owned-local"]
+        )
+
+    def test_progress_is_monotonic_across_all_modes(self) -> None:
+        def make_scene(sid: str, studio_id: str = "st-1", tag_id: str = "tag-1") -> dict:
+            return {
+                "id": sid,
+                "title": f"Scene {sid}",
+                "code": "",
+                "details": "",
+                "release_date": "2025-01-01",
+                "urls": [],
+                "studio": {"id": studio_id, "name": "Studio 1", "parent": None},
+                "images": [],
+                "tags": [{"id": tag_id, "name": "TagOne"}],
+                "performers": [
+                    {"performer": {"id": "p1-sid", "name": "Alice"}},
+                    {"performer": {"id": "p2-sid", "name": "Bob"}},
+                ],
+            }
+
+        def build_completer():
+            logger = MagicMock()
+            stashbox = MagicMock(spec=StashboxClient)
+            stashbox.query_scenes_by_performers.return_value = {
+                "p1-sid": [make_scene("sc-p1"), make_scene("sc-p2")],
+                "p2-sid": [make_scene("sc-p3")],
+            }
+            stashbox.find_studio_children.return_value = []
+            stashbox.query_scenes_by_studio.return_value = [make_scene("sc-st1")]
+            stashbox.query_scenes_by_tags.return_value = [make_scene("sc-tg1")]
+
+            local_stash = MagicMock()
+            local_stash.find_tag.return_value = {"id": "1", "name": "Completionist"}
+            local_stash.find_performers.return_value = [
+                {"id": 1, "name": "Alice", "tags": [{"name": "Completionist"}], "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}]},
+                {"id": 2, "name": "Bob", "tags": [{"name": "Completionist"}], "stash_ids": [{"endpoint": "ep", "stash_id": "p2-sid"}]},
+            ]
+            local_stash.find_studios_by_tags.return_value = [
+                {"id": "1", "name": "Studio 1", "tags": [{"name": "Completionist"}], "stash_ids": [{"endpoint": "ep", "stash_id": "st-1"}]}
+            ]
+            local_stash.find_child_tags.return_value = [
+                {"id": "c1", "name": "TagOne", "stash_ids": [{"endpoint": "ep", "stash_id": "tag-1"}]}
+            ]
+            local_stash.find_scenes_by_stash_ids.return_value = []
+            local_stash.find_scenes_updated_paginated.return_value = []
+
+            missing_stash = MagicMock()
+            missing_stash.address = "http://missing:9998"
+            missing_stash.get_or_create_tag.side_effect = lambda name, stash_ids=None: {"id": abs(hash(name)) % 1000, "name": name}
+            missing_stash.find_performers_by_stash_ids.return_value = [
+                {"id": 10, "updated_at": "2026-12-14T00:00:00Z", "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}]},
+                {"id": 20, "updated_at": "2026-12-14T00:00:00Z", "stash_ids": [{"endpoint": "ep", "stash_id": "p2-sid"}]},
+            ]
+            missing_stash.find_studios.return_value = [{"id": 50}]
+            missing_stash.find_all_scenes_with_provenance.return_value = []
+            missing_stash.create_scene.side_effect = lambda payload: {"id": abs(hash(payload["title"])) % 10000}
+            missing_stash.find_scenes_paginated.return_value = []
+
+            completer = StashCompleter(
+                {"performerTags": ["Completionist"], "stashboxEndpoint": "ep", "sceneExcludeTags": []},
+                logger,
+                stashbox,
+                local_stash,
+                missing_stash,
+            )
+            return completer, logger
+
+        for runner in (
+            lambda c: c.process_performers(),
+            lambda c: c.process_studios(),
+            lambda c: c.process_tags(),
+            lambda c: c.process_all(),
+        ):
+            completer, logger = build_completer()
+            runner(completer)
+            values = [call.args[0] for call in logger.progress.call_args_list]
+            self.assertGreater(len(values), 0)
+            self.assertEqual(values[-1], 1.0)
+            for prev, curr in zip(values, values[1:]):
+                self.assertLessEqual(prev, curr)
+                self.assertGreaterEqual(prev, 0.0)
+                self.assertLessEqual(curr, 1.0)
+
+    def test_stashdb_missing_studio_image_logs_debug_not_error(self) -> None:
+        client = StashDbClient("https://stashdb.org/graphql", "api-key")
+        with (
+            patch.object(
+                client,
+                "_gql_query",
+                return_value={"data": {"findStudio": {"id": "st-no-img", "images": []}}},
+            ),
+            patch("StashDbClient.logger") as mock_logger,
+        ):
+            result = client.query_studio_image("st-no-img")
+
+        self.assertIsNone(result)
+        mock_logger.debug.assert_any_call(
+            "No image found for studio with Stash ID st-no-img."
+        )
+        mock_logger.error.assert_not_called()
 
 
 if __name__ == "__main__":

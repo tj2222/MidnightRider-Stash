@@ -54,6 +54,9 @@ stash_ids {
 # Scene fragment for finding scenes by stash_id
 SCENE_FRAGMENT = "id title stash_ids { stash_id endpoint }"
 
+# Lightweight scene fragment for single-scene lookup (includes performer IDs for linking checks)
+SCENE_LOOKUP_FRAGMENT = "id title stash_ids { stash_id endpoint } performers { id }"
+
 # Scene fragment including updated_at for incremental duplicate cleanup
 SCENE_UPDATED_FRAGMENT = "id title updated_at stash_ids { stash_id endpoint }"
 

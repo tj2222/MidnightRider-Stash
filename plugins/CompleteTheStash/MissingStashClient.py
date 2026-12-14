@@ -7,6 +7,7 @@ from graphql_queries import (
     PERFORMER_FRAGMENT,
     PERFORMER_SYNC_FRAGMENT,
     SCENE_FRAGMENT,
+    SCENE_LOOKUP_FRAGMENT,
     SCENE_PROVENANCE_FRAGMENT,
 )
 from stash_types import Performer, Scene, Studio, Tag
@@ -152,7 +153,8 @@ class MissingStashClient:
                     "endpoint": self.stashbox_endpoint,
                     "modifier": "EQUALS",
                 }
-            }
+            },
+            fragment=SCENE_LOOKUP_FRAGMENT,
         )
 
     def find_scenes_by_stash_ids(self, stash_ids: list[str]) -> list[Scene]:

@@ -237,7 +237,7 @@ class StashDbClient(StashboxClient):
                         self.endpoint, "studio_image", studio_stash_id, image_url, now
                     )
                 return image_url
-            logger.error(
+            logger.debug(
                 f"No image found for studio with Stash ID {studio_stash_id}."
             )
             return None

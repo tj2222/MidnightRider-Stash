@@ -786,8 +786,168 @@ class TestStashCompleterProvenanceWorkflows(unittest.TestCase):
             completer.process_all()
             cleanup_spy.assert_called_once()
 
+        missing_stash.find_all_scenes_with_provenance.assert_called_once()
         missing_stash.destroy_scene.assert_called_once_with(601)
         self.assertEqual(scene_states[600]["custom_fields"], {"cts_tag": "POV [Completionist]"})
+
+    def test_process_all_shares_snapshot_and_merges_provenance_on_newly_created_scene(self) -> None:
+        shared_scene = _make_stashbox_scene(
+            "sc-multi",
+            title="Triple Match Scene",
+            details="Original plot",
+            studio_id="st-1",
+            studio_name="Tracked Studio",
+            tags=[{"id": "sb-tag-1", "name": "POV"}],
+            performers=[{"performer": {"id": "p1-sid", "name": "Alice"}}],
+        )
+        stashbox = MagicMock(spec=StashboxClient)
+        stashbox.query_scenes_by_performers.return_value = {"p1-sid": [shared_scene]}
+        stashbox.find_studio_children.return_value = []
+        stashbox.query_scenes_by_studio.return_value = [shared_scene]
+        stashbox.query_scenes_by_tags.return_value = [shared_scene]
+
+        local_stash = MagicMock()
+        local_stash.find_tag.return_value = {"id": "t-comp", "name": "Completionist"}
+        local_stash.find_performers.return_value = [
+            {
+                "id": 1,
+                "name": "Alice",
+                "tags": [{"name": "Completionist"}],
+                "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}],
+            }
+        ]
+        local_stash.find_studios_by_tags.return_value = [
+            {
+                "id": 7,
+                "name": "Tracked Studio",
+                "tags": [{"name": "Completionist"}],
+                "stash_ids": [{"endpoint": "ep", "stash_id": "st-1"}],
+            }
+        ]
+        local_stash.find_child_tags.return_value = [
+            {"id": "c1", "name": "POV", "stash_ids": [{"endpoint": "ep", "stash_id": "sb-tag-1"}]}
+        ]
+        local_stash.find_scenes_by_stash_ids.return_value = []
+        local_stash.find_scenes_updated_paginated.return_value = []
+
+        missing_stash = self._base_missing_mock(
+            {"POV": 12, "cts_performer": 901, "cts_studio": 902, "cts_tag": 903}
+        )
+        missing_stash.find_all_scenes_with_provenance.return_value = []
+        missing_stash.find_performers_by_stash_ids.return_value = [
+            {"id": 10, "updated_at": "2026-12-14T00:00:00Z", "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}]}
+        ]
+
+        completer = StashCompleter(
+            {"performerTags": ["Completionist"], "stashboxEndpoint": "ep", "sceneExcludeTags": []},
+            MagicMock(),
+            stashbox,
+            local_stash,
+            missing_stash,
+        )
+        completer.process_all()
+
+        # Existing missing scenes loaded only once across entire Update All run
+        missing_stash.find_all_scenes_with_provenance.assert_called_once()
+        # Shared scene created only once (Studios & Tags see it in shared snapshot)
+        missing_stash.create_scene.assert_called_once()
+        # Performers known from Performers mode are reused in Studios & Tags without re-querying
+        missing_stash.find_performers_by_stash_ids.assert_called_once_with(["p1-sid"])
+
+        # Studios & Tags updated the newly created scene's provenance while keeping cts_performer
+        self.assertEqual(missing_stash.update_scene.call_count, 2)
+        studio_update, tag_update = [c.args[0] for c in missing_stash.update_scene.call_args_list]
+        self.assertEqual(
+            studio_update,
+            {
+                "id": 999,
+                "custom_fields": {"partial": {"cts_studio": "Tracked Studio [Completionist]"}},
+                "details": (
+                    "[CompleteTheStash]\n"
+                    "Performer: Alice [Completionist]\n"
+                    "Studio: Tracked Studio [Completionist]\n"
+                    "---\nOriginal plot"
+                ),
+                "tag_ids": [12, 901, 902],
+            },
+        )
+        self.assertEqual(
+            tag_update,
+            {
+                "id": 999,
+                "custom_fields": {"partial": {"cts_tag": "POV [Completionist]"}},
+                "details": (
+                    "[CompleteTheStash]\n"
+                    "Performer: Alice [Completionist]\n"
+                    "Studio: Tracked Studio [Completionist]\n"
+                    "Tag: POV [Completionist]\n"
+                    "---\nOriginal plot"
+                ),
+                "tag_ids": [12, 901, 902, 903],
+            },
+        )
+
+    def test_process_all_shares_snapshot_without_provenance_preventing_duplicates(self) -> None:
+        shared_scene = _make_stashbox_scene(
+            "sc-dup-guard",
+            title="Dup Guard Scene",
+            details="Plot",
+            studio_id="st-1",
+            studio_name="Tracked Studio",
+            performers=[{"performer": {"id": "p1-sid", "name": "Alice"}}],
+        )
+        stashbox = MagicMock(spec=StashboxClient)
+        stashbox.query_scenes_by_performers.return_value = {"p1-sid": [shared_scene]}
+        stashbox.find_studio_children.return_value = []
+        stashbox.query_scenes_by_studio.return_value = [shared_scene]
+        stashbox.query_scenes_by_tags.return_value = []
+
+        local_stash = MagicMock()
+        local_stash.find_tag.return_value = {"id": "t-comp", "name": "Completionist"}
+        local_stash.find_performers.return_value = [
+            {
+                "id": 1,
+                "name": "Alice",
+                "tags": [{"name": "Completionist"}],
+                "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}],
+            }
+        ]
+        local_stash.find_studios_by_tags.return_value = [
+            {
+                "id": 7,
+                "name": "Tracked Studio",
+                "tags": [{"name": "Completionist"}],
+                "stash_ids": [{"endpoint": "ep", "stash_id": "st-1"}],
+            }
+        ]
+        local_stash.find_child_tags.return_value = []
+        local_stash.find_scenes_by_stash_ids.return_value = []
+        local_stash.find_scenes_updated_paginated.return_value = []
+
+        missing_stash = self._base_missing_mock()
+        missing_stash.find_all_scenes.return_value = []
+        missing_stash.find_performers_by_stash_ids.return_value = [
+            {"id": 10, "updated_at": "2026-12-14T00:00:00Z", "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}]}
+        ]
+
+        completer = StashCompleter(
+            {
+                "performerTags": ["Completionist"],
+                "stashboxEndpoint": "ep",
+                "sceneExcludeTags": [],
+                "enableSceneProvenance": False,
+            },
+            MagicMock(),
+            stashbox,
+            local_stash,
+            missing_stash,
+        )
+        completer.process_all()
+
+        missing_stash.find_all_scenes.assert_called_once()
+        missing_stash.find_all_scenes_with_provenance.assert_not_called()
+        missing_stash.create_scene.assert_called_once()
+        missing_stash.update_scene.assert_not_called()
 
     def test_process_input_dispatches_process_all(self) -> None:
         completer = MagicMock()
