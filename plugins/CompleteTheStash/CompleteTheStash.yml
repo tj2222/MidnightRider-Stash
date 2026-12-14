@@ -19,6 +19,10 @@ interface: raw
 #       - Scene.Create.Post
 #       - Scene.Update.Post
 tasks:
+  - name: Update All
+    description: Run Performers, Studios, and Tags modes together, prune orphaned scenes, and remove newly-added scenes
+    defaultArgs:
+      mode: process_all
   - name: Performers
     description: Create missing scenes for tagged performers
     defaultArgs:
@@ -58,7 +62,7 @@ settings:
     type: STRING
   performerTags:
     displayName: Selection tags (performers, studios, and parent tags)
-    description: Comma-separated tag names selecting what to complete: performers and studios tagged with any of these tags, plus child tags under any of these tags.
+    description: "Comma-separated tag names selecting what to complete: performers and studios tagged with any of these tags, plus child tags under any of these tags."
     type: STRING
   sceneExcludeTags:
     displayName: Exclude scenes with tags

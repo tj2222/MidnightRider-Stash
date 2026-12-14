@@ -13,7 +13,9 @@ from SceneProvenance import (
     apply_provenance_to_details,
     compute_scene_provenance_update,
     format_provenance_value,
+    has_any_provenance,
     has_other_source_provenance,
+    has_source_provenance,
 )
 from StashboxCache import parse_iso_timestamp
 
@@ -58,18 +60,68 @@ class StashCompleter:
         self._clock = clock
         self._cache = cache
         self._missing_tag_id_cache: dict[str, int] = {}
+        self._missing_tag_id_by_stash_id: dict[tuple[str, str], int] = {}
         self._missing_studio_id_cache: dict[str, int] = {}
 
     def _is_provenance_enabled(self) -> bool:
         value = self.config.get("enableSceneProvenance")
         return True if value is None else bool(value)
 
-    def _get_missing_tag_id(self, tag_name: str) -> int:
+    @staticmethod
+    def _extract_tag_stash_ids(tag: dict[str, Any]) -> list[dict[str, str]] | None:
+        extracted: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for entry in tag.get("stash_ids") or []:
+            if not isinstance(entry, dict):
+                continue
+            endpoint = entry.get("endpoint")
+            stash_id = entry.get("stash_id")
+            if endpoint and stash_id:
+                pair = (str(endpoint), str(stash_id))
+                if pair not in seen:
+                    seen.add(pair)
+                    extracted.append({"endpoint": pair[0], "stash_id": pair[1]})
+        return extracted or None
+
+    def _get_missing_tag_id(
+        self,
+        tag_name: str,
+        stash_ids: list[dict[str, str]] | None = None,
+    ) -> int:
+        if stash_ids:
+            for entry in stash_ids:
+                ep = entry.get("endpoint")
+                sid = entry.get("stash_id")
+                if ep and sid:
+                    cached_sid_id = self._missing_tag_id_by_stash_id.get((str(ep), str(sid)))
+                    if cached_sid_id is not None:
+                        return cached_sid_id
+
         cache_key = tag_name.casefold()
         tag_id = self._missing_tag_id_cache.get(cache_key)
-        if tag_id is None:
-            tag_id = self.missing_stash_client.get_or_create_tag(tag_name)["id"]
-            self._missing_tag_id_cache[cache_key] = tag_id
+        if tag_id is not None:
+            if stash_ids:
+                for entry in stash_ids:
+                    ep = entry.get("endpoint")
+                    sid = entry.get("stash_id")
+                    if ep and sid:
+                        self._missing_tag_id_by_stash_id[(str(ep), str(sid))] = tag_id
+            return tag_id
+
+        if stash_ids:
+            tag = self.missing_stash_client.get_or_create_tag(
+                tag_name, stash_ids=stash_ids
+            )
+        else:
+            tag = self.missing_stash_client.get_or_create_tag(tag_name)
+        tag_id = tag["id"]
+        self._missing_tag_id_cache[cache_key] = tag_id
+        if stash_ids:
+            for entry in stash_ids:
+                ep = entry.get("endpoint")
+                sid = entry.get("stash_id")
+                if ep and sid:
+                    self._missing_tag_id_by_stash_id[(str(ep), str(sid))] = tag_id
         return tag_id
 
     def _get_cts_tag_id(self, tag_name: str) -> int:
@@ -92,6 +144,8 @@ class StashCompleter:
         source_type: str,
         provenance_by_scene_id: dict[str, str],
         existing_missing_scenes: list[dict] | None = None,
+        prune_orphans: bool = True,
+        cleared_orphan_candidates: set[str] | None = None,
     ) -> int:
         if not self._is_provenance_enabled():
             return 0
@@ -110,30 +164,83 @@ class StashCompleter:
             f"Syncing {cts_key} provenance across {total} existing missing scene(s)..."
         )
         updated_count = 0
+        destroyed_count = 0
         last_log = self._clock()
         for idx, existing_scene in enumerate(existing_missing_scenes, start=1):
             stash_id = self._get_stash_id(existing_scene)
             if stash_id:
                 desired_value = provenance_by_scene_id.get(stash_id)
-                update_input = compute_scene_provenance_update(
-                    existing_scene, source_type, desired_value, self._get_cts_tag_id
+                is_clearing = not (desired_value or "").strip()
+                had_this_source = is_clearing and has_source_provenance(
+                    existing_scene, source_type
                 )
-                if update_input is not None:
-                    self.missing_stash_client.update_scene(update_input)
-                    updated_count += 1
-                    self.logger.debug(
-                        f"Updated {cts_key} provenance on scene "
-                        f"'{existing_scene.get('title')}' (ID: {existing_scene['id']})."
+                if (
+                    had_this_source
+                    and not has_other_source_provenance(existing_scene, source_type)
+                    and prune_orphans
+                ):
+                    self.missing_stash_client.destroy_scene(existing_scene["id"])
+                    destroyed_count += 1
+                    self.logger.info(
+                        f"Destroyed scene '{existing_scene.get('title')}' (ID: {existing_scene['id']}) "
+                        f"after clearing last provenance ({cts_key})."
                     )
+                else:
+                    update_input = compute_scene_provenance_update(
+                        existing_scene, source_type, desired_value, self._get_cts_tag_id
+                    )
+                    if update_input is not None:
+                        self.missing_stash_client.update_scene(update_input)
+                        updated_count += 1
+                        self.logger.debug(
+                            f"Updated {cts_key} provenance on scene "
+                            f"'{existing_scene.get('title')}' (ID: {existing_scene['id']})."
+                        )
+                    if (
+                        had_this_source
+                        and cleared_orphan_candidates is not None
+                        and existing_scene.get("id") is not None
+                    ):
+                        cleared_orphan_candidates.add(str(existing_scene["id"]))
             last_log = self._maybe_log_progress(
                 last_log,
-                f"Syncing {cts_key} provenance: {idx}/{total} checked ({updated_count} updated)...",
+                f"Syncing {cts_key} provenance: {idx}/{total} checked "
+                f"({updated_count} updated, {destroyed_count} destroyed)...",
             )
 
         self.logger.info(
-            f"Provenance sync ({cts_key}) complete: updated {updated_count} scene(s)."
+            f"Provenance sync ({cts_key}) complete: updated {updated_count} scene(s), "
+            f"destroyed {destroyed_count} orphaned scene(s)."
         )
         return updated_count
+
+    def _prune_orphaned_provenance_scenes(self, cleared_scene_ids: set[str]) -> int:
+        """Destroy scenes whose CTS provenance was cleared in an Update All run and retain none."""
+        if not self._is_provenance_enabled() or not cleared_scene_ids:
+            return 0
+
+        existing_missing_scenes = (
+            self.missing_stash_client.find_all_scenes_with_provenance()
+        )
+        destroyed_count = 0
+        for scene in existing_missing_scenes:
+            scene_id = scene.get("id")
+            if (
+                scene_id is not None
+                and str(scene_id) in cleared_scene_ids
+                and not has_any_provenance(scene)
+            ):
+                self.missing_stash_client.destroy_scene(scene_id)
+                destroyed_count += 1
+                self.logger.info(
+                    f"Destroyed orphaned scene '{scene.get('title')}' (ID: {scene_id}) "
+                    f"after clearing all CTS provenance."
+                )
+
+        self.logger.info(
+            f"Orphaned scene pruning complete: destroyed {destroyed_count} scene(s)."
+        )
+        return destroyed_count
 
     def _maybe_log_progress(self, last_log: float, message: str) -> float:
         now = self._clock()
@@ -183,8 +290,15 @@ class StashCompleter:
         tags = scene["tags"]
         tag_ids = []
 
+        endpoint = self.config.get("stashboxEndpoint")
         for tag in tags:
-            tag_ids.append(self._get_missing_tag_id(tag["name"]))
+            tag_stash_id = tag.get("uuid") or tag.get("id")
+            tag_stash_ids = (
+                [{"endpoint": endpoint, "stash_id": str(tag_stash_id)}]
+                if endpoint and tag_stash_id
+                else None
+            )
+            tag_ids.append(self._get_missing_tag_id(tag["name"], stash_ids=tag_stash_ids))
 
         details = scene["details"]
         custom_fields: dict[str, Any] | None = None
@@ -269,7 +383,9 @@ class StashCompleter:
 
         if local_studio.get("tags"):
             studio_input["tag_ids"] = [
-                self._get_missing_tag_id(tag["name"])
+                self._get_missing_tag_id(
+                    tag["name"], stash_ids=self._extract_tag_stash_ids(tag)
+                )
                 for tag in local_studio["tags"]
                 if isinstance(tag, dict) and tag.get("name")
             ]
@@ -607,7 +723,9 @@ class StashCompleter:
         del performer_input["id"]
 
         tag_ids = [
-            self._get_missing_tag_id(tag["name"])
+            self._get_missing_tag_id(
+                tag["name"], stash_ids=self._extract_tag_stash_ids(tag)
+            )
             for tag in performer_input.get("tags") or []
         ]
         performer_input["tag_ids"] = tag_ids
@@ -665,7 +783,12 @@ class StashCompleter:
 
         return performers
 
-    def process_performers(self):
+    def process_performers(
+        self,
+        run_cleanup: bool = True,
+        prune_orphans: bool = True,
+        cleared_orphan_candidates: set[str] | None = None,
+    ):
         selected_local_performers = self.find_selected_local_performers()
         selected_local_performers_with_stash_ids = []
         performer_pairs: list[tuple[dict, str]] = []
@@ -780,8 +903,14 @@ class StashCompleter:
                 f"Processed {idx}/{total_with_id} performer(s)...",
             )
 
-        self._sync_existing_scene_provenance("performer", provenance_by_scene_id)
-        self._cleanup_duplicate_missing_scenes()
+        self._sync_existing_scene_provenance(
+            "performer",
+            provenance_by_scene_id,
+            prune_orphans=prune_orphans,
+            cleared_orphan_candidates=cleared_orphan_candidates,
+        )
+        if run_cleanup:
+            self._cleanup_duplicate_missing_scenes()
 
     def process_performer(
         self,
@@ -1591,11 +1720,21 @@ class StashCompleter:
             return []
         return self.local_stash_client.find_studios_by_tags(tag_ids)
 
-    def process_studios(self):
+    def process_studios(
+        self,
+        run_cleanup: bool = True,
+        prune_orphans: bool = True,
+        cleared_orphan_candidates: set[str] | None = None,
+    ):
         selected_studios = self.find_selected_local_studios()
         if not selected_studios:
             self.logger.info("No studios found with configured tags.")
-            self._sync_existing_scene_provenance("studio", {})
+            self._sync_existing_scene_provenance(
+                "studio",
+                {},
+                prune_orphans=prune_orphans,
+                cleared_orphan_candidates=cleared_orphan_candidates,
+            )
             return
 
         endpoint = self.config.get("stashboxEndpoint")
@@ -1625,7 +1764,12 @@ class StashCompleter:
 
         if not all_studio_stash_ids:
             self.logger.info("No studios with valid Stashbox IDs found.")
-            self._sync_existing_scene_provenance("studio", {})
+            self._sync_existing_scene_provenance(
+                "studio",
+                {},
+                prune_orphans=prune_orphans,
+                cleared_orphan_candidates=cleared_orphan_candidates,
+            )
             return
 
         self.logger.info(f"Querying scenes for {len(all_studio_stash_ids)} studio(s)...")
@@ -1668,15 +1812,28 @@ class StashCompleter:
             "studio",
             provenance_by_scene_id,
             existing_missing_scenes=existing_missing_scenes,
+            prune_orphans=prune_orphans,
+            cleared_orphan_candidates=cleared_orphan_candidates,
         )
-        self._cleanup_duplicate_missing_scenes()
+        if run_cleanup:
+            self._cleanup_duplicate_missing_scenes()
         self._log_process_summary("Studios", len(created_ids))
 
-    def process_tags(self):
+    def process_tags(
+        self,
+        run_cleanup: bool = True,
+        prune_orphans: bool = True,
+        cleared_orphan_candidates: set[str] | None = None,
+    ):
         resolved_parent_tags = self._resolve_tags()
         if not resolved_parent_tags:
             self.logger.warning("No valid tags found for tag selection.")
-            self._sync_existing_scene_provenance("tag", {})
+            self._sync_existing_scene_provenance(
+                "tag",
+                {},
+                prune_orphans=prune_orphans,
+                cleared_orphan_candidates=cleared_orphan_candidates,
+            )
             return
 
         resolved_tags: list[tuple[str, str]] = []
@@ -1711,7 +1868,12 @@ class StashCompleter:
 
         if not resolved_tags:
             self.logger.info("No tags with valid Stashbox IDs found.")
-            self._sync_existing_scene_provenance("tag", {})
+            self._sync_existing_scene_provenance(
+                "tag",
+                {},
+                prune_orphans=prune_orphans,
+                cleared_orphan_candidates=cleared_orphan_candidates,
+            )
             return
 
         self.logger.info(f"Querying scenes for {len(resolved_tags)} tag(s)...")
@@ -1757,9 +1919,35 @@ class StashCompleter:
             "tag",
             provenance_by_scene_id,
             existing_missing_scenes=existing_missing_scenes,
+            prune_orphans=prune_orphans,
+            cleared_orphan_candidates=cleared_orphan_candidates,
         )
-        self._cleanup_duplicate_missing_scenes()
+        if run_cleanup:
+            self._cleanup_duplicate_missing_scenes()
         self._log_process_summary("Tags", len(created_ids))
+
+    def process_all(self) -> None:
+        """Run Performers, Studios, and Tags modes together, then prune orphans and clean duplicates once."""
+        self.logger.info("Running Update All (Performers, Studios, Tags)...")
+        cleared_orphan_candidates: set[str] = set()
+        self.process_performers(
+            run_cleanup=False,
+            prune_orphans=False,
+            cleared_orphan_candidates=cleared_orphan_candidates,
+        )
+        self.process_studios(
+            run_cleanup=False,
+            prune_orphans=False,
+            cleared_orphan_candidates=cleared_orphan_candidates,
+        )
+        self.process_tags(
+            run_cleanup=False,
+            prune_orphans=False,
+            cleared_orphan_candidates=cleared_orphan_candidates,
+        )
+        self._prune_orphaned_provenance_scenes(cleared_orphan_candidates)
+        self._cleanup_duplicate_missing_scenes()
+        self.logger.info("Update All complete.")
 
     def process_scene_by_id(self, scene_id: int):
         scene = self.local_stash_client.find_scene_by_id(scene_id)

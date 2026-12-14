@@ -12,6 +12,24 @@ from graphql_queries import (
 from stash_types import Performer, Scene, Studio, Tag
 
 
+def _normalize_stash_ids(stash_ids: list[dict[str, str]] | None) -> list[dict[str, str]]:
+    if not stash_ids:
+        return []
+    normalized: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in stash_ids:
+        if not isinstance(entry, dict):
+            continue
+        endpoint = entry.get("endpoint")
+        stash_id = entry.get("stash_id")
+        if endpoint and stash_id:
+            pair = (str(endpoint), str(stash_id))
+            if pair not in seen:
+                seen.add(pair)
+                normalized.append({"endpoint": pair[0], "stash_id": pair[1]})
+    return normalized
+
+
 class MissingStashClient:
     def __init__(self, scheme: str, host: str, port: int, api_key: str, stashbox_endpoint: str, logger: Any) -> None:
         self.address = f"{scheme}://{host}:{port}"
@@ -27,23 +45,76 @@ class MissingStashClient:
         )
         self.logger = logger
         self._tag_cache: dict[str, Tag] = {}
+        self._tag_cache_by_stash_id: dict[tuple[str, str], Tag] = {}
 
     def get_configuration(self) -> dict[str, Any]:
         return self.missing_stash.get_configuration()
 
-    def get_or_create_tag(self, tag_name: str) -> Tag:
+    def get_or_create_tag(
+        self, tag_name: str, stash_ids: list[dict[str, str]] | None = None
+    ) -> Tag:
+        normalized_stash_ids = _normalize_stash_ids(stash_ids)
+        for entry in normalized_stash_ids:
+            cached_by_sid = self._tag_cache_by_stash_id.get(
+                (entry["endpoint"], entry["stash_id"])
+            )
+            if cached_by_sid is not None:
+                return cached_by_sid
+
         cache_key = tag_name.casefold()
         cached_tag = self._tag_cache.get(cache_key)
         if cached_tag is not None:
+            for entry in normalized_stash_ids:
+                self._tag_cache_by_stash_id[(entry["endpoint"], entry["stash_id"])] = cached_tag
             return cached_tag
 
-        # Use create=False first to avoid stashapi's info-level logging on creation
-        tag = self.missing_stash.find_tag({"name": tag_name}, create=False)
+        tag: Tag | None = None
+        for entry in normalized_stash_ids:
+            try:
+                found = self.missing_stash.find_tags(
+                    {
+                        "stash_id_endpoint": {
+                            "endpoint": entry["endpoint"],
+                            "stash_id": entry["stash_id"],
+                            "modifier": "EQUALS",
+                        }
+                    },
+                    fragment="id name",
+                )
+                if found:
+                    tag = found[0]
+                    break
+            except Exception as exc:
+                self.logger.debug(
+                    f"Tag stash_id_endpoint lookup failed ({exc}); falling back to name lookup."
+                )
+                break
+
+        if not tag:
+            # Use create=False first to avoid stashapi's info-level logging on creation
+            tag = self.missing_stash.find_tag({"name": tag_name}, create=False)
+
         if not tag:
             self.logger.debug(f"Could not find tag with name='{tag_name}', creating")
-            tag = self.missing_stash.create_tag({"name": tag_name})
+            if normalized_stash_ids:
+                try:
+                    tag = self.missing_stash.create_tag(
+                        {"name": tag_name, "stash_ids": normalized_stash_ids}
+                    )
+                except Exception as exc:
+                    self.logger.warning(
+                        f"Creating tag '{tag_name}' with stash_ids failed ({exc}); retrying without stash_ids."
+                    )
+                    tag = self.missing_stash.create_tag({"name": tag_name})
+            else:
+                tag = self.missing_stash.create_tag({"name": tag_name})
+
         if tag:
             self._tag_cache[cache_key] = tag
+            if tag.get("name"):
+                self._tag_cache[tag["name"].casefold()] = tag
+            for entry in normalized_stash_ids:
+                self._tag_cache_by_stash_id[(entry["endpoint"], entry["stash_id"])] = tag
         return tag
 
     def create_scene(self, scene_data: dict[str, Any]) -> Scene | None:

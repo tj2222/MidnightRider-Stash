@@ -166,21 +166,29 @@ def compute_scene_provenance_update(
     return update_input
 
 
+def has_source_provenance(scene: dict[str, Any], source_type: str) -> bool:
+    """Return True if `scene` carries provenance for `source_type`."""
+    key = SOURCE_KEY[source_type]
+    custom_fields = scene.get("custom_fields") or {}
+    val = custom_fields.get(key)
+    if isinstance(val, str) and val.strip():
+        return True
+    key_lower = key.lower()
+    return any(
+        isinstance(tag, dict) and (tag.get("name") or "").lower() == key_lower
+        for tag in (scene.get("tags") or [])
+    )
+
+
+def has_any_provenance(scene: dict[str, Any]) -> bool:
+    """Return True if `scene` carries provenance from any configured source."""
+    return any(has_source_provenance(scene, src) for src in SOURCE_ORDER)
+
+
 def has_other_source_provenance(scene: dict[str, Any], excluded_source: str) -> bool:
     """Return True if `scene` carries provenance from any source other than `excluded_source`."""
-    custom_fields = scene.get("custom_fields") or {}
-    tag_names = {
-        (tag.get("name") or "").lower()
-        for tag in (scene.get("tags") or [])
-        if isinstance(tag, dict)
-    }
-    for src in SOURCE_ORDER:
-        if src == excluded_source:
-            continue
-        key = SOURCE_KEY[src]
-        val = custom_fields.get(key)
-        if isinstance(val, str) and val.strip():
-            return True
-        if key.lower() in tag_names:
-            return True
-    return False
+    return any(
+        has_source_provenance(scene, src)
+        for src in SOURCE_ORDER
+        if src != excluded_source
+    )

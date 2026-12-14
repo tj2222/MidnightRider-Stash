@@ -557,6 +557,186 @@ class TestConfigParsing(unittest.TestCase):
         self.assertEqual(cfg_trimmed.performer_tags, ["TagA", "TagB"])
         self.assertEqual(cfg_trimmed.scene_exclude_tags, ["Compilation", "VR"])
 
+    def test_plugin_yml_has_no_unquoted_colon_in_plain_scalars(self) -> None:
+        yml_path = PLUGIN_DIR / "CompleteTheStash.yml"
+        for line_no, raw in enumerate(yml_path.read_text(encoding="utf-8").splitlines(), start=1):
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#") or ":" not in stripped:
+                continue
+            _, _, value = stripped.partition(":")
+            val = value.strip()
+            if not val or val.startswith(('"', "'")):
+                continue
+            self.assertNotIn(
+                ": ",
+                val,
+                f"Unquoted ': ' in YAML scalar at {yml_path.name}:{line_no}: {raw}",
+            )
+
+
+class TestTagStashIdsAssignment(unittest.TestCase):
+    def test_missing_stash_client_get_or_create_tag_with_stash_ids_and_fallbacks(self) -> None:
+        logger = MagicMock()
+        client = MissingStashClient("http", "localhost", 9998, "k", "https://stashdb.org/graphql", logger)
+        mock_iface = MagicMock()
+        client.missing_stash = mock_iface
+
+        sid_list = [{"endpoint": "https://stashdb.org/graphql", "stash_id": "tag-uuid-1"}]
+
+        # 1) Found by stash_id_endpoint even if local name differs (e.g., renamed tag)
+        mock_iface.find_tags.return_value = [{"id": 70, "name": "RenamedLocalTag"}]
+        found = client.get_or_create_tag("RemoteTagName", stash_ids=sid_list)
+        self.assertEqual(found, {"id": 70, "name": "RenamedLocalTag"})
+        mock_iface.find_tags.assert_called_once_with(
+            {
+                "stash_id_endpoint": {
+                    "endpoint": "https://stashdb.org/graphql",
+                    "stash_id": "tag-uuid-1",
+                    "modifier": "EQUALS",
+                }
+            },
+            fragment="id name",
+        )
+        mock_iface.find_tag.assert_not_called()
+        mock_iface.create_tag.assert_not_called()
+
+        # Cached by (endpoint, stash_id) and by both remote & resolved local name
+        self.assertEqual(client.get_or_create_tag("DifferentCase", stash_ids=sid_list), found)
+        self.assertEqual(client.get_or_create_tag("renamedlocaltag"), found)
+        self.assertEqual(mock_iface.find_tags.call_count, 1)
+
+        # 2) Not found anywhere -> creates with stash_ids
+        mock_iface.find_tags.return_value = []
+        mock_iface.find_tag.return_value = None
+        mock_iface.create_tag.return_value = {"id": 71, "name": "CreatedWithSid"}
+        sid2 = [{"endpoint": "https://stashdb.org/graphql", "stash_id": "tag-uuid-2"}]
+        created = client.get_or_create_tag("CreatedWithSid", stash_ids=sid2)
+        self.assertEqual(created, {"id": 71, "name": "CreatedWithSid"})
+        mock_iface.create_tag.assert_called_once_with(
+            {"name": "CreatedWithSid", "stash_ids": sid2}
+        )
+
+        # 3) Falls back gracefully if find_tags(stash_id_endpoint) or create_tag(stash_ids) errors
+        mock_iface.find_tags.side_effect = Exception("Unknown field stash_id_endpoint")
+        mock_iface.find_tag.return_value = None
+        mock_iface.create_tag.side_effect = [
+            Exception("Unknown field stash_ids"),
+            {"id": 72, "name": "FallbackTag"},
+        ]
+        sid3 = [{"endpoint": "https://stashdb.org/graphql", "stash_id": "tag-uuid-3"}]
+        fallback = client.get_or_create_tag("FallbackTag", stash_ids=sid3)
+        self.assertEqual(fallback, {"id": 72, "name": "FallbackTag"})
+        self.assertEqual(
+            mock_iface.create_tag.call_args_list[-1].args[0],
+            {"name": "FallbackTag"},
+        )
+        logger.warning.assert_called_once()
+
+    def test_completer_forwards_tag_stash_ids_in_scenes_performers_and_studios(self) -> None:
+        stashbox = MagicMock(spec=StashboxClient)
+        local_stash = MagicMock()
+        local_stash.download_performer_image.return_value = None
+        local_stash.download_studio_image.return_value = None
+        missing_stash = MagicMock()
+        calls: list[tuple[str, list[dict[str, str]] | None]] = []
+
+        def tag_resolver(name: str, stash_ids=None):
+            calls.append((name, stash_ids))
+            return {"id": 100 + len(calls), "name": name}
+
+        missing_stash.get_or_create_tag.side_effect = tag_resolver
+        missing_stash.create_scene.return_value = {"id": 900}
+
+        completer = StashCompleter(
+            {
+                "performerTags": ["Completionist"],
+                "stashboxEndpoint": "https://stashdb.org/graphql",
+                "sceneExcludeTags": [],
+                "enableSceneProvenance": True,
+            },
+            MagicMock(),
+            stashbox,
+            local_stash,
+            missing_stash,
+        )
+
+        # Scene creation forwards StashDB id, TPDB uuid, and leaves name-only & cts_* tags without stash_ids
+        completer.create_scene(
+            {
+                "id": "sc-1",
+                "code": "",
+                "title": "Scene Tags",
+                "urls": [],
+                "release_date": None,
+                "images": [],
+                "details": "",
+                "tags": [
+                    {"id": "sb-tag-uuid", "name": "StashDbTag"},
+                    {"uuid": "tpdb-tag-uuid", "name": "TpdbTag"},
+                    {"name": "NameOnlyTag"},
+                ],
+            },
+            [],
+            studio_id=None,
+            provenance_source="performer",
+            provenance_value="Alice [Completionist]",
+        )
+        self.assertEqual(
+            calls,
+            [
+                (
+                    "StashDbTag",
+                    [{"endpoint": "https://stashdb.org/graphql", "stash_id": "sb-tag-uuid"}],
+                ),
+                (
+                    "TpdbTag",
+                    [{"endpoint": "https://stashdb.org/graphql", "stash_id": "tpdb-tag-uuid"}],
+                ),
+                ("NameOnlyTag", None),
+                ("cts_performer", None),
+            ],
+        )
+
+        # Performer and studio conversion forward tag["stash_ids"] from local entities
+        calls.clear()
+        completer._convert_local_performer_to_missing_stash_input(
+            {
+                "id": 1,
+                "name": "Alice",
+                "tags": [
+                    {
+                        "name": "LocalPerfTag",
+                        "stash_ids": [{"endpoint": "https://stashdb.org/graphql", "stash_id": "perf-tag-1"}],
+                    }
+                ],
+            }
+        )
+        completer._convert_local_studio_to_missing_stash_input(
+            {
+                "name": "StudioOne",
+                "tags": [
+                    {
+                        "name": "LocalStudioTag",
+                        "stash_ids": [{"endpoint": "https://stashdb.org/graphql", "stash_id": "studio-tag-1"}],
+                    }
+                ],
+            },
+            "st-1",
+        )
+        self.assertEqual(
+            calls,
+            [
+                (
+                    "LocalPerfTag",
+                    [{"endpoint": "https://stashdb.org/graphql", "stash_id": "perf-tag-1"}],
+                ),
+                (
+                    "LocalStudioTag",
+                    [{"endpoint": "https://stashdb.org/graphql", "stash_id": "studio-tag-1"}],
+                ),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

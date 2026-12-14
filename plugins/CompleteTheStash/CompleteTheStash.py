@@ -203,7 +203,10 @@ def process_input(json_input, stash_completer: StashCompleter):
     event_type = json_input.get("args", {}).get("hookContext", {}).get("type")
     mode = json_input.get("args", {}).get("mode")
     endpoint = stash_completer.stashbox_client.endpoint
-    if mode == "process_performers":
+    if mode == "process_all":
+        logger.info(f"Running Update All for endpoint {endpoint}.")
+        stash_completer.process_all()
+    elif mode == "process_performers":
         logger.info(f"Processing performers for endpoint {endpoint}.")
         stash_completer.process_performers()
     elif mode == "process_studios":

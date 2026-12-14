@@ -21,7 +21,7 @@ You can find the original plugin here: https://github.com/Serechops/Serechops-St
 - **Performers, Studios, and Tags modes**: Complete missing scenes for tagged performers, tagged studios (including sub-studios from StashDB/TPDB), and child tags under configured selection tags.
 - **Primary-first metadata copying**: Copies rich performer and studio metadata/portraits from your primary Stash before falling back to remote stashbox data, and links co-stars on created scenes across all modes.
 - **Scene exclusion filtering**: Exclude scenes matching configured tags (e.g., `Compilation`, `Virtual Reality`).
-- **Scene provenance tracking**: Optionally annotate why each missing scene exists using `cts_performer`, `cts_studio`, and `cts_tag` tags, per-source custom fields, and a prepended description header (`enableSceneProvenance`, enabled by default).
+- **Scene provenance tracking**: Optionally annotate why each missing scene exists using `cts_performer`, `cts_studio`, and `cts_tag` tags, per-source custom fields, and a prepended description header (`enableSceneProvenance`, enabled by default). Scenes whose last remaining `cts_*` provenance is cleared are automatically pruned from missing Stash.
 - **Automatic & incremental cleanup**: Removes missing scenes once you add or match them in your main Stash — incrementally at the end of runs, on-demand via **Remove Newly-Added Scenes**, or immediately via optional scene hooks.
 - **StashDB rate limiting & SQLite caching**: Enforces 60 req/min rate limiting, large pages/batched queries, and an incremental local SQLite cache (clearable via **Clear StashDB Cache**).
 
@@ -80,6 +80,7 @@ Optional configuration values:
 
 Run any of the plugin's tasks from **Settings → Tasks → CompleteTheStash** in your primary Stash:
 
+- **Update All**: Run **Performers**, **Studios**, and **Tags** together, then prune orphaned scenes and remove newly-added scenes once at the end.
 - **Performers**: Sync tagged performers and create their missing scenes.
 - **Studios**: Create missing scenes for tagged studios and their stashbox sub-studios.
 - **Tags**: Create missing scenes for child tags under configured selection tags.
