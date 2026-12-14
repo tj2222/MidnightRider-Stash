@@ -13,10 +13,12 @@ from SceneProvenance import (
     compute_scene_provenance_update,
     format_provenance_value,
 )
+from StashboxCache import parse_iso_timestamp
 
 if TYPE_CHECKING:
     from LocalStashClient import LocalStashClient
     from MissingStashClient import MissingStashClient
+    from StashboxCache import StashboxCache
     from StashboxClient import StashboxClient
 
 
@@ -29,6 +31,7 @@ class StashCompleter:
         local_stash_client: LocalStashClient,
         missing_stash_client: MissingStashClient,
         clock: Callable[[], float] = time.monotonic,
+        cache: StashboxCache | None = None,
     ):
         self.stashbox_client = stashbox_client
         self.local_stash_client = local_stash_client
@@ -36,6 +39,7 @@ class StashCompleter:
         self.config = config
         self.logger = logger
         self._clock = clock
+        self._cache = cache
         self._cts_tag_id_cache: dict[str, int] = {}
 
     def _is_provenance_enabled(self) -> bool:
@@ -622,13 +626,232 @@ class StashCompleter:
         else:
             self.logger.info(f"{process_name}: No new scenes to create.")
 
-    def _cleanup_duplicate_missing_scenes(self):
-        """Destroy scenes from missing Stash that now exist in local Stash.
+    def remove_newly_added_scenes(self) -> int:
+        """Remove scenes from missing Stash that have been added or matched in local Stash."""
+        return self._cleanup_duplicate_missing_scenes()
 
-        Uses pagination to avoid loading all scenes into memory at once.
-        """
+    def _cleanup_duplicate_missing_scenes(self) -> int:
+        """Destroy scenes from missing Stash that now exist in local Stash."""
+        endpoint = self.config.get("stashboxEndpoint")
+        watermark_key = getattr(self.missing_stash_client, "address", "default")
+
+        if self._cache is not None and endpoint:
+            hit, watermark = self._cache.get_metadata(
+                endpoint,
+                "local_cleanup_watermark",
+                watermark_key,
+                ttl_seconds=None,
+            )
+            if hit and isinstance(watermark, str) and watermark:
+                return self._cleanup_duplicate_missing_scenes_incremental(
+                    endpoint, watermark_key, watermark
+                )
+
+        initial_watermark: str | None = None
+        if self._cache is not None and endpoint:
+            try:
+                latest = self.local_stash_client.find_scenes_updated_paginated(
+                    endpoint, 1, 1
+                )
+                if latest:
+                    initial_watermark = latest[0].get("updated_at")
+            except Exception as exc:
+                self.logger.debug(
+                    f"Could not peek initial local cleanup watermark ({exc}); skipping watermark save."
+                )
+
+        destroyed_count = self._cleanup_duplicate_missing_scenes_full(endpoint)
+        if self._cache is not None and endpoint and initial_watermark:
+            self._cache.set_metadata(
+                endpoint,
+                "local_cleanup_watermark",
+                watermark_key,
+                initial_watermark,
+                time.time(),
+            )
+            self.logger.debug(f"Saved initial local cleanup watermark: {initial_watermark}")
+        return destroyed_count
+
+    def _cleanup_duplicate_missing_scenes_incremental(
+        self, endpoint: str, watermark_key: str, watermark: str
+    ) -> int:
+        watermark_dt = parse_iso_timestamp(watermark)
+        self.logger.info(
+            f"Checking newly-added/updated local scenes since {watermark} to remove from missing Stash..."
+        )
+
+        recent_stash_ids: list[str] = []
+        seen_stash_ids: set[str] = set()
+        newest_updated_at: str | None = None
+        scanned_local = 0
+        page = 1
+        last_log = self._clock()
+        reached_watermark = False
+
+        while True:
+            batch = self.local_stash_client.find_scenes_updated_paginated(
+                endpoint, page, LOCAL_SCENES_PER_PAGE
+            )
+            if not batch:
+                break
+            if page == 1:
+                newest_updated_at = batch[0].get("updated_at")
+
+            for scene in batch:
+                scanned_local += 1
+                scene_updated = scene.get("updated_at")
+                if scene_updated and parse_iso_timestamp(scene_updated) < watermark_dt:
+                    reached_watermark = True
+                    break
+                stash_id = self._get_stash_id(scene)
+                if stash_id and stash_id not in seen_stash_ids:
+                    seen_stash_ids.add(stash_id)
+                    recent_stash_ids.append(stash_id)
+
+            self.logger.debug(
+                f"Incremental cleanup: local Stash page {page} scanned "
+                f"({scanned_local} scene(s), {len(recent_stash_ids)} recent stash ID(s))."
+            )
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Incremental cleanup: scanning recent local scenes — page {page} "
+                f"({len(recent_stash_ids)} stash ID(s) collected)...",
+            )
+            if reached_watermark or len(batch) < LOCAL_SCENES_PER_PAGE:
+                break
+            page += 1
+
+        destroyed_count = 0
+        if recent_stash_ids:
+            destroyed_scene_ids: set[int] = set()
+            last_log = self._clock()
+            total_ids = len(recent_stash_ids)
+            for idx in range(0, total_ids, LOCAL_SCENES_PER_PAGE):
+                chunk = recent_stash_ids[idx : idx + LOCAL_SCENES_PER_PAGE]
+                matches = self.missing_stash_client.find_scenes_by_stash_ids(chunk)
+                for missing_scene in matches:
+                    scene_id = missing_scene["id"]
+                    if scene_id in destroyed_scene_ids:
+                        continue
+                    destroyed_scene_ids.add(scene_id)
+                    self.missing_stash_client.destroy_scene(scene_id)
+                    self.logger.info(
+                        f"Destroyed missing scene: {missing_scene['title']} (ID: {scene_id})"
+                    )
+                    destroyed_count += 1
+                checked = min(idx + len(chunk), total_ids)
+                self.logger.debug(
+                    f"Incremental cleanup: checked {checked}/{total_ids} stash ID(s) against missing Stash "
+                    f"({destroyed_count} destroyed)."
+                )
+                last_log = self._maybe_log_progress(
+                    last_log,
+                    f"Incremental cleanup: checked {checked}/{total_ids} stash ID(s) ({destroyed_count} destroyed)...",
+                )
+
+        if (
+            self._cache is not None
+            and newest_updated_at
+            and parse_iso_timestamp(newest_updated_at) > watermark_dt
+        ):
+            self._cache.set_metadata(
+                endpoint,
+                "local_cleanup_watermark",
+                watermark_key,
+                newest_updated_at,
+                time.time(),
+            )
+            self.logger.debug(f"Advanced local cleanup watermark to {newest_updated_at}.")
+
+        if not recent_stash_ids:
+            self.logger.info(
+                f"Incremental duplicate cleanup complete: no local scenes updated since {watermark} (0 destroyed)."
+            )
+        else:
+            self.logger.info(
+                f"Incremental duplicate cleanup complete: checked {len(recent_stash_ids)} recently updated "
+                f"local scene stash ID(s) across {scanned_local} scanned scene(s) ({destroyed_count} destroyed)."
+            )
+        return destroyed_count
+
+    def _cleanup_duplicate_missing_scenes_full(self, endpoint: str | None) -> int:
+        if not endpoint:
+            return self._cleanup_duplicate_missing_scenes_legacy()
+
+        self.logger.info("Cleaning up duplicate scenes from missing Stash (full sweep)...")
+        matched_to_destroy: list[tuple[int, str]] = []
+        seen_scene_ids: set[int] = set()
+        missing_scanned = 0
+        page = 1
+        last_log = self._clock()
+
+        try:
+            while True:
+                missing_scenes_batch = self.missing_stash_client.find_scenes_paginated(
+                    page, LOCAL_SCENES_PER_PAGE
+                )
+                if not missing_scenes_batch:
+                    break
+                missing_scanned += len(missing_scenes_batch)
+                batch_pairs: list[tuple[dict, str]] = []
+                unique_batch_sids: list[str] = []
+                seen_batch_sids: set[str] = set()
+
+                for missing_scene in missing_scenes_batch:
+                    sid = self._get_stash_id(missing_scene)
+                    if sid:
+                        batch_pairs.append((missing_scene, sid))
+                        if sid not in seen_batch_sids:
+                            seen_batch_sids.add(sid)
+                            unique_batch_sids.append(sid)
+
+                if unique_batch_sids:
+                    local_matches = self.local_stash_client.find_scenes_by_stash_ids(
+                        endpoint, unique_batch_sids
+                    )
+                    matched_local_sids = {
+                        sid
+                        for local_scene in local_matches
+                        if (sid := self._get_stash_id(local_scene))
+                    }
+                    for missing_scene, sid in batch_pairs:
+                        scene_id = missing_scene["id"]
+                        if sid in matched_local_sids and scene_id not in seen_scene_ids:
+                            seen_scene_ids.add(scene_id)
+                            matched_to_destroy.append((scene_id, missing_scene["title"]))
+
+                self.logger.debug(
+                    f"Cleanup: missing Stash page {page} returned {len(missing_scenes_batch)} scene(s) "
+                    f"({missing_scanned} checked, {len(matched_to_destroy)} matched for removal)."
+                )
+                last_log = self._maybe_log_progress(
+                    last_log,
+                    f"Cleanup: checking missing Stash scenes — page {page} "
+                    f"({missing_scanned} checked, {len(matched_to_destroy)} matched)...",
+                )
+                if len(missing_scenes_batch) < LOCAL_SCENES_PER_PAGE:
+                    break
+                page += 1
+        except Exception as exc:
+            self.logger.warning(
+                f"Batch stash_ids_endpoint cleanup failed ({exc}); falling back to legacy full scan."
+            )
+            return self._cleanup_duplicate_missing_scenes_legacy()
+
+        destroyed_count = 0
+        for scene_id, title in matched_to_destroy:
+            self.missing_stash_client.destroy_scene(scene_id)
+            self.logger.info(f"Destroyed missing scene: {title} (ID: {scene_id})")
+            destroyed_count += 1
+
+        self.logger.info(
+            f"Duplicate cleanup complete: checked {missing_scanned} missing scene(s) ({destroyed_count} destroyed)."
+        )
+        return destroyed_count
+
+    def _cleanup_duplicate_missing_scenes_legacy(self) -> int:
+        """Destroy scenes from missing Stash that now exist in local Stash using full pagination."""
         self.logger.info("Cleaning up duplicate scenes from missing Stash...")
-        # Build set of local scene stash_ids using pagination
         self.logger.debug("Building set of local scene stash IDs...")
         local_scene_stash_ids: set[str] = set()
         page = 1
@@ -656,8 +879,8 @@ class StashCompleter:
 
         self.logger.debug(f"Found {len(local_scene_stash_ids)} local scene stash IDs")
 
-        # Process missing scenes in batches and destroy duplicates
-        destroyed_count = 0
+        matched_to_destroy: list[tuple[int, str]] = []
+        seen_scene_ids: set[int] = set()
         missing_scanned = 0
         page = 1
         last_log = self._clock()
@@ -668,27 +891,38 @@ class StashCompleter:
             missing_scanned += len(missing_scenes_batch)
             for missing_scene in missing_scenes_batch:
                 missing_scene_stash_id = self._get_stash_id(missing_scene)
-                if missing_scene_stash_id and missing_scene_stash_id in local_scene_stash_ids:
-                    self.missing_stash_client.destroy_scene(missing_scene["id"])
-                    self.logger.info(f"Destroyed missing scene: {missing_scene['title']} (ID: {missing_scene['id']})")
-                    destroyed_count += 1
+                scene_id = missing_scene["id"]
+                if (
+                    missing_scene_stash_id
+                    and missing_scene_stash_id in local_scene_stash_ids
+                    and scene_id not in seen_scene_ids
+                ):
+                    seen_scene_ids.add(scene_id)
+                    matched_to_destroy.append((scene_id, missing_scene["title"]))
             self.logger.debug(
                 f"Cleanup: missing Stash page {page} returned {len(missing_scenes_batch)} scene(s) "
-                f"({missing_scanned} checked, {destroyed_count} destroyed)."
+                f"({missing_scanned} checked, {len(matched_to_destroy)} matched)."
             )
             last_log = self._maybe_log_progress(
                 last_log,
                 f"Cleanup: checking missing Stash scenes — page {page} "
-                f"({missing_scanned} checked, {destroyed_count} destroyed)...",
+                f"({missing_scanned} checked, {len(matched_to_destroy)} matched)...",
             )
             if len(missing_scenes_batch) < LOCAL_SCENES_PER_PAGE:
                 break
             page += 1
 
+        destroyed_count = 0
+        for scene_id, title in matched_to_destroy:
+            self.missing_stash_client.destroy_scene(scene_id)
+            self.logger.info(f"Destroyed missing scene: {title} (ID: {scene_id})")
+            destroyed_count += 1
+
         self.logger.info(
             f"Duplicate cleanup complete: checked {missing_scanned} missing scene(s) "
             f"against {len(local_scene_stash_ids)} local stash ID(s) ({destroyed_count} destroyed)."
         )
+        return destroyed_count
 
     def _ensure_performers_for_scenes(self, scenes: list) -> dict[str, int]:
         """Create/find all performers referenced in scenes, returns {stash_id: missing_id} map."""

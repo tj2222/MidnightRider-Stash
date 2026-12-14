@@ -8,6 +8,7 @@ from stash_types import Performer, Scene, Studio, Tag
 
 class MissingStashClient:
     def __init__(self, scheme: str, host: str, port: int, api_key: str, stash_db_endpoint: str, logger: Any) -> None:
+        self.address = f"{scheme}://{host}:{port}"
         self.stash_db_endpoint = stash_db_endpoint
         self.missing_stash = StashInterface(
             {
@@ -68,6 +69,34 @@ class MissingStashClient:
                 }
             }
         )
+
+    def find_scenes_by_stash_ids(self, stash_ids: list[str]) -> list[Scene]:
+        if not stash_ids:
+            return []
+        try:
+            return self.missing_stash.find_scenes(
+                {
+                    "stash_ids_endpoint": {
+                        "endpoint": self.stash_db_endpoint,
+                        "stash_ids": stash_ids,
+                        "modifier": "EQUALS",
+                    }
+                },
+                fragment=SCENE_FRAGMENT,
+            )
+        except Exception as exc:
+            self.logger.warning(
+                f"Batch stash_ids_endpoint query failed ({exc}); falling back to per-ID queries."
+            )
+            scenes: list[Scene] = []
+            seen_ids: set[int] = set()
+            for sid in stash_ids:
+                for scene in self.find_scenes_by_stash_id(sid):
+                    scene_id = scene.get("id")
+                    if scene_id is not None and scene_id not in seen_ids:
+                        seen_ids.add(scene_id)
+                        scenes.append(scene)
+            return scenes
 
     def find_performers_by_stash_id(self, stash_id: str) -> list[Performer]:
         return self.missing_stash.find_performers(

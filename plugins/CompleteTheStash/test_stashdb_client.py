@@ -1005,6 +1005,9 @@ class TestProgressAndDebugLogging(unittest.TestCase):
         missing_stash.find_performers_by_stash_id.side_effect = slow_find_performers
         missing_stash.find_scenes_by_stash_id.side_effect = slow_find_scenes
         local_stash.find_scenes_paginated.side_effect = slow_local_pages
+        local_stash.find_scenes_by_stash_ids.return_value = [
+            {"id": 1, "stash_ids": [{"endpoint": "ep", "stash_id": "sc1"}]}
+        ]
         missing_stash.find_scenes_paginated.side_effect = slow_missing_pages
 
         completer = StashCompleter(
@@ -1031,7 +1034,7 @@ class TestProgressAndDebugLogging(unittest.TestCase):
         self.assertTrue(any("Ensuring performers in missing Stash: 1/2 checked..." in m for m in info_msgs))
         self.assertTrue(any("Creating up to 2 missing scene(s)..." in m for m in info_msgs))
         self.assertTrue(any("Creating missing scenes: 1/2 processed" in m for m in info_msgs))
-        self.assertTrue(any("Cleanup: scanning local Stash scenes" in m for m in info_msgs))
+        self.assertTrue(any("Cleaning up duplicate scenes from missing Stash" in m for m in info_msgs))
         self.assertTrue(any("Cleanup: checking missing Stash scenes" in m for m in info_msgs))
         self.assertTrue(any("Duplicate cleanup complete:" in m for m in info_msgs))
         self.assertTrue(any("Checking performer 1/2:" in m for m in debug_msgs))

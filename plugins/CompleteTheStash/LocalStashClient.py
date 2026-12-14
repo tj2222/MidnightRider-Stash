@@ -6,7 +6,7 @@ import requests
 from stashapi.stashapp import StashInterface
 
 from constants import DEFAULT_IMAGE_FORMAT, LOCAL_STUDIOS_PER_PAGE
-from graphql_queries import PERFORMER_FRAGMENT, SCENE_FRAGMENT
+from graphql_queries import PERFORMER_FRAGMENT, SCENE_FRAGMENT, SCENE_UPDATED_FRAGMENT
 from stash_types import Performer, Scene, ServerConnection, Tag
 
 
@@ -86,6 +86,41 @@ class LocalStashClient:
         """Find scenes with pagination support."""
         filter = {"page": page, "per_page": per_page}
         return self.local_stash.find_scenes(filter=filter, fragment=SCENE_FRAGMENT)
+
+    def find_scenes_updated_paginated(
+        self, endpoint: str, page: int, per_page: int
+    ) -> list[Scene]:
+        """Find scenes having a stash_id for `endpoint`, sorted newest updated_at first."""
+        return self.local_stash.find_scenes(
+            {
+                "stash_id_endpoint": {
+                    "endpoint": endpoint,
+                    "modifier": "NOT_NULL",
+                }
+            },
+            filter={
+                "page": page,
+                "per_page": per_page,
+                "sort": "updated_at",
+                "direction": "DESC",
+            },
+            fragment=SCENE_UPDATED_FRAGMENT,
+        )
+
+    def find_scenes_by_stash_ids(self, endpoint: str, stash_ids: list[str]) -> list[Scene]:
+        """Find local scenes matching any stash_id in `stash_ids` for `endpoint`."""
+        if not stash_ids:
+            return []
+        return self.local_stash.find_scenes(
+            {
+                "stash_ids_endpoint": {
+                    "endpoint": endpoint,
+                    "stash_ids": stash_ids,
+                    "modifier": "EQUALS",
+                }
+            },
+            fragment=SCENE_FRAGMENT,
+        )
 
     def find_studios_by_tags(self, tag_ids: list[str]):
         studios = []

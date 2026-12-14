@@ -472,7 +472,12 @@ class StashboxCache:
         return result
 
     def get_metadata(
-        self, endpoint: str, category: str, cache_key: str, ttl_seconds: float, now: float
+        self,
+        endpoint: str,
+        category: str,
+        cache_key: str,
+        ttl_seconds: float | None,
+        now: float = 0.0,
     ) -> tuple[bool, Any]:
         row = self._conn.execute(
             """
@@ -482,7 +487,9 @@ class StashboxCache:
             """,
             (endpoint, category, cache_key),
         ).fetchone()
-        if row is None or (now - row["cached_at"]) >= ttl_seconds:
+        if row is None:
+            return False, None
+        if ttl_seconds is not None and (now - row["cached_at"]) >= ttl_seconds:
             return False, None
         try:
             return True, json.loads(row["value_json"])

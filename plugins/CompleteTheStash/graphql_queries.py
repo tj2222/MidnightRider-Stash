@@ -21,6 +21,9 @@ scenes {
 # Scene fragment for finding scenes by stash_id
 SCENE_FRAGMENT = "id title stash_ids { stash_id endpoint }"
 
+# Scene fragment including updated_at for incremental duplicate cleanup
+SCENE_UPDATED_FRAGMENT = "id title updated_at stash_ids { stash_id endpoint }"
+
 # Scene fragment including fields required for provenance sync
 SCENE_PROVENANCE_FRAGMENT = """
 id

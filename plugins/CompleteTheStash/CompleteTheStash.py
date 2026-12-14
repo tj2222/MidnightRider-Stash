@@ -204,6 +204,9 @@ def process_input(json_input, stash_completer: StashCompleter):
     elif mode == "process_tags":
         logger.info(f"Processing tags for endpoint {endpoint}.")
         stash_completer.process_tags()
+    elif mode == "remove_newly_added_scenes":
+        logger.info(f"Removing newly-added scenes for endpoint {endpoint}.")
+        stash_completer.remove_newly_added_scenes()
     elif event_type in ["Scene.Create.Post", "Scene.Update.Post"]:
         try:
             scene_id = json_input.get("args", {}).get("hookContext", {}).get("id")
@@ -275,6 +278,7 @@ def execute():
                 stashbox_client,
                 local_stash_client,
                 missing_stash_client,
+                cache=stashbox_cache,
             )
             process_input(json_input, stash_completer)
 
@@ -302,14 +306,16 @@ def execute():
             "enableSceneHooks": complete_the_stash_config.enable_scene_hooks,
             "enableSceneProvenance": complete_the_stash_config.enable_scene_provenance,
         }
-        stash_completer = StashCompleter(
-            config,
-            logger,
-            stashbox_client,
-            local_stash_client,
-            missing_stash_client,
-        )
-        process_input(json_input, stash_completer)
+        with StashboxCache(get_default_cache_path()) as stashbox_cache:
+            stash_completer = StashCompleter(
+                config,
+                logger,
+                stashbox_client,
+                local_stash_client,
+                missing_stash_client,
+                cache=stashbox_cache,
+            )
+            process_input(json_input, stash_completer)
 
 
 if __name__ == "__main__":
