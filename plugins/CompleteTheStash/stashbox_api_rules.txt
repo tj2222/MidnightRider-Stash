@@ -1,0 +1,7 @@
+1: All applications/scripts must identify themselves in the User-Agent header, or alternatively the Api-User-Agent header.
+
+2: Commercial use of StashDB data is not allowed.
+
+3: Scene search is not allowed. Please use fingerprint search, or a scene query.
+
+4: Please observe a rate limit of 60 req/minute.
