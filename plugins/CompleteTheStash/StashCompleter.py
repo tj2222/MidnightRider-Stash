@@ -5,6 +5,7 @@ import datetime
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, urlparse
 
 from constants import LOCAL_SCENES_PER_PAGE, PERFORMERS_PER_PAGE, PROGRESS_LOG_INTERVAL_SECONDS
 from SceneProvenance import (
@@ -20,6 +21,21 @@ if TYPE_CHECKING:
     from MissingStashClient import MissingStashClient
     from StashboxCache import StashboxCache
     from StashboxClient import StashboxClient
+
+
+_UNSET = object()
+
+
+def _is_timestamp_up_to_date(local_ts: str, synced_ts: str) -> bool:
+    try:
+        return parse_iso_timestamp(local_ts) <= parse_iso_timestamp(synced_ts)
+    except ValueError:
+        return local_ts == synced_ts
+
+
+def _is_default_stash_image_url(image_url: str) -> bool:
+    query = parse_qs(urlparse(image_url).query)
+    return any(v.lower() == "true" for v in query.get("default", []))
 
 
 class StashCompleter:
@@ -40,18 +56,22 @@ class StashCompleter:
         self.logger = logger
         self._clock = clock
         self._cache = cache
-        self._cts_tag_id_cache: dict[str, int] = {}
+        self._missing_tag_id_cache: dict[str, int] = {}
 
     def _is_provenance_enabled(self) -> bool:
         value = self.config.get("enableSceneProvenance")
         return True if value is None else bool(value)
 
-    def _get_cts_tag_id(self, tag_name: str) -> int:
-        tag_id = self._cts_tag_id_cache.get(tag_name)
+    def _get_missing_tag_id(self, tag_name: str) -> int:
+        cache_key = tag_name.casefold()
+        tag_id = self._missing_tag_id_cache.get(cache_key)
         if tag_id is None:
             tag_id = self.missing_stash_client.get_or_create_tag(tag_name)["id"]
-            self._cts_tag_id_cache[tag_name] = tag_id
+            self._missing_tag_id_cache[cache_key] = tag_id
         return tag_id
+
+    def _get_cts_tag_id(self, tag_name: str) -> int:
+        return self._get_missing_tag_id(tag_name)
 
     def _matching_configured_tags(self, item: dict) -> list[str]:
         configured_by_lower = {
@@ -162,8 +182,7 @@ class StashCompleter:
         tag_ids = []
 
         for tag in tags:
-            missing_tag = self.missing_stash_client.get_or_create_tag(tag["name"])
-            tag_ids.append(missing_tag["id"])
+            tag_ids.append(self._get_missing_tag_id(tag["name"]))
 
         details = scene["details"]
         custom_fields: dict[str, Any] | None = None
@@ -266,46 +285,249 @@ class StashCompleter:
         self.logger.error(f"Failed to create studio '{studio_name}'")
         return None
 
-    def get_or_create_missing_performer(
-        self, local_performer: Any, performer_stash_id: str
-    ) -> int | None:
-        performer_input = self._convert_local_performer_to_missing_stash_input(local_performer)
+    def _performer_sync_cache_key(self, performer_stash_id: str) -> str:
+        address = getattr(self.missing_stash_client, "address", "default")
+        return f"{address}|{performer_stash_id}"
 
-        existing_performers = self.missing_stash_client.find_performers_by_stash_id(
-            performer_stash_id
-        )
-        if existing_performers:
-            if len(existing_performers) > 1:
-                self.logger.warning(
-                    f"Multiple performers found with stash ID {performer_stash_id}. Using the first one."
-                )
+    def _is_performer_unchanged(
+        self,
+        performer_stash_id: str,
+        existing_performer: dict[str, Any],
+        local_updated_at: str | None,
+    ) -> bool:
+        if not local_updated_at:
+            return False
 
-            performer_id = existing_performers[0]["id"]
-            self.logger.debug(
-                f"Performer {performer_input['name']}: Matched with Stash ID {performer_stash_id} "
-                f"to missing Stash ID {performer_id}"
+        endpoint = self.config.get("stashboxEndpoint")
+        missing_id = existing_performer.get("id")
+        if self._cache is not None and endpoint:
+            hit, cached = self._cache.get_metadata(
+                endpoint,
+                "performer_sync",
+                self._performer_sync_cache_key(performer_stash_id),
+                ttl_seconds=None,
+            )
+            return (
+                hit
+                and isinstance(cached, dict)
+                and cached.get("missing_id") is not None
+                and missing_id is not None
+                and str(cached["missing_id"]) == str(missing_id)
+                and isinstance(cached.get("local_updated_at"), str)
+                and bool(cached["local_updated_at"])
+                and _is_timestamp_up_to_date(local_updated_at, cached["local_updated_at"])
             )
 
+        missing_updated_at = existing_performer.get("updated_at")
+        return (
+            isinstance(missing_updated_at, str)
+            and bool(missing_updated_at)
+            and _is_timestamp_up_to_date(local_updated_at, missing_updated_at)
+        )
+
+    def _record_performer_synced(
+        self,
+        performer_stash_id: str,
+        missing_id: Any,
+        local_updated_at: str | None,
+    ) -> None:
+        endpoint = self.config.get("stashboxEndpoint")
+        if (
+            self._cache is not None
+            and endpoint
+            and missing_id is not None
+            and local_updated_at
+        ):
+            self._cache.set_metadata(
+                endpoint,
+                "performer_sync",
+                self._performer_sync_cache_key(performer_stash_id),
+                {"missing_id": str(missing_id), "local_updated_at": local_updated_at},
+                time.time(),
+            )
+
+    def _lookup_performers_by_stash_ids(
+        self,
+        stash_ids: list[str],
+        fetch_batch: Callable[[list[str]], list[dict[str, Any]]],
+        debug_prefix: str,
+        progress_label: str,
+    ) -> dict[str, dict[str, Any]]:
+        unique_ids = list(dict.fromkeys(sid for sid in stash_ids if sid))
+        if not unique_ids:
+            return {}
+
+        endpoint = self.config.get("stashboxEndpoint")
+        if not endpoint:
+            return {}
+
+        by_stash_id: dict[str, dict[str, Any]] = {}
+        total_ids = len(unique_ids)
+        last_log = self._clock()
+        for idx in range(0, total_ids, PERFORMERS_PER_PAGE):
+            chunk = unique_ids[idx : idx + PERFORMERS_PER_PAGE]
+            chunk_set = set(chunk)
+            found = fetch_batch(chunk)
+            for performer in found:
+                if not isinstance(performer, dict):
+                    continue
+                for sid_entry in performer.get("stash_ids") or []:
+                    if not isinstance(sid_entry, dict) or sid_entry.get("endpoint") != endpoint:
+                        continue
+                    sid = sid_entry.get("stash_id")
+                    if sid not in chunk_set:
+                        continue
+                    existing = by_stash_id.get(sid)
+                    if existing is None:
+                        by_stash_id[sid] = performer
+                    elif existing.get("id") != performer.get("id"):
+                        self.logger.warning(
+                            f"Multiple performers found with stash ID {sid}. Using the first one."
+                        )
+
+            checked = min(idx + len(chunk), total_ids)
+            self.logger.debug(
+                f"{debug_prefix}: checked {checked}/{total_ids} stash ID(s) "
+                f"({len(by_stash_id)} matched)."
+            )
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"{progress_label}: {checked}/{total_ids} checked...",
+            )
+
+        return by_stash_id
+
+    def _lookup_missing_performers_by_stash_ids(
+        self, stash_ids: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        return self._lookup_performers_by_stash_ids(
+            stash_ids,
+            self.missing_stash_client.find_performers_by_stash_ids,
+            "Bulk missing Stash performer lookup",
+            "Looking up performers in missing Stash",
+        )
+
+    def _lookup_local_performers_by_stash_ids(
+        self, stash_ids: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        endpoint = self.config.get("stashboxEndpoint")
+        if not endpoint:
+            return {}
+        return self._lookup_performers_by_stash_ids(
+            stash_ids,
+            lambda chunk: self.local_stash_client.find_performers_by_stash_ids(endpoint, chunk),
+            "Bulk local Stash performer lookup",
+            "Looking up performers in local Stash",
+        )
+
+    def _sync_missing_performer(
+        self,
+        local_performer: Any,
+        performer_stash_id: str,
+        existing_performer: Any = _UNSET,
+        fallback_image_url: str | None = None,
+    ) -> tuple[int | None, str]:
+        if existing_performer is _UNSET:
+            existing_performers = self.missing_stash_client.find_performers_by_stash_id(
+                performer_stash_id
+            )
+            if existing_performers:
+                if len(existing_performers) > 1:
+                    self.logger.warning(
+                        f"Multiple performers found with stash ID {performer_stash_id}. Using the first one."
+                    )
+                existing_performer = existing_performers[0]
+            else:
+                existing_performer = None
+
+        performer_name = local_performer.get("name", "Unknown")
+        local_updated_at = local_performer.get("updated_at")
+
+        if existing_performer is not None:
+            performer_id = existing_performer["id"]
+            if self._is_performer_unchanged(
+                performer_stash_id, existing_performer, local_updated_at
+            ):
+                self.logger.debug(
+                    f"Performer {performer_name}: Unchanged since last sync "
+                    f"(missing Stash ID {performer_id}); skipping update."
+                )
+                return performer_id, "unchanged"
+
+            self.logger.debug(
+                f"Performer {performer_name}: Updating missing Stash ID {performer_id} "
+                f"(Stash ID {performer_stash_id})."
+            )
+            performer_input = self._convert_local_performer_to_missing_stash_input(
+                local_performer,
+                fallback_image_url=fallback_image_url,
+            )
             performer_input["id"] = performer_id
             if performer_input.get("custom_fields"):
-                performer_input["custom_fields"] = { "full": performer_input["custom_fields"] }
-            self.missing_stash_client.update_performer(performer_input)
-            return performer_id
+                performer_input["custom_fields"] = {
+                    "full": performer_input["custom_fields"]
+                }
+            updated = self.missing_stash_client.update_performer(performer_input)
+            if updated is not None:
+                self._record_performer_synced(
+                    performer_stash_id, performer_id, local_updated_at
+                )
+            return performer_id, "updated"
 
+        performer_input = self._convert_local_performer_to_missing_stash_input(
+            local_performer,
+            fallback_image_url=fallback_image_url,
+        )
         performer = self.missing_stash_client.create_performer(performer_input)
         if performer:
-            self.logger.info(f"Performer created: {performer_input['name']} (stashbox ID: {performer_stash_id})")
-            return performer["id"]
+            self.logger.info(
+                f"Performer created: {performer_input['name']} (stashbox ID: {performer_stash_id})"
+            )
+            self._record_performer_synced(
+                performer_stash_id, performer["id"], local_updated_at
+            )
+            return performer["id"], "created"
         self.logger.error(f"Failed to create performer '{performer_input['name']}'")
-        return None
+        return None, "failed"
 
-    def _convert_local_performer_to_missing_stash_input(self, local_performer):
+    def get_or_create_missing_performer(
+        self,
+        local_performer: Any,
+        performer_stash_id: str,
+        existing_performer: Any = _UNSET,
+    ) -> int | None:
+        performer_id, _ = self._sync_missing_performer(
+            local_performer, performer_stash_id, existing_performer=existing_performer
+        )
+        return performer_id
+
+    def _convert_local_performer_to_missing_stash_input(
+        self,
+        local_performer: dict[str, Any],
+        fallback_image_url: str | None = None,
+    ):
         # Use deepcopy to avoid mutating nested structures in the original performer object
         performer_input = copy.deepcopy(local_performer)
         del performer_input["id"]
 
-        tag_ids = [self.missing_stash_client.get_or_create_tag(tag["name"])["id"] for tag in performer_input["tags"]]
+        tag_ids = [
+            self._get_missing_tag_id(tag["name"])
+            for tag in performer_input.get("tags") or []
+        ]
         performer_input["tag_ids"] = tag_ids
+
+        if not performer_input.get("image"):
+            image_path = local_performer.get("image_path")
+            if isinstance(image_path, str) and image_path and not (
+                fallback_image_url and _is_default_stash_image_url(image_path)
+            ):
+                image_data = self.local_stash_client.download_performer_image(
+                    local_performer
+                )
+                if isinstance(image_data, str) and image_data:
+                    performer_input["image"] = image_data
+            if not performer_input.get("image") and fallback_image_url:
+                performer_input["image"] = fallback_image_url
 
         keys_to_delete = [
             "tags", "scenes", "scene_count",
@@ -352,39 +574,61 @@ class StashCompleter:
     def process_performers(self):
         selected_local_performers = self.find_selected_local_performers()
         selected_local_performers_with_stash_ids = []
-        missing_performers_by_stash_id = {}
+        performer_pairs: list[tuple[dict, str]] = []
+        endpoint = self.config.get("stashboxEndpoint")
 
-        total_local = len(selected_local_performers)
-        self.logger.info(
-            f"Found {total_local} local performer(s); syncing performers to missing Stash..."
-        )
-        last_log = self._clock()
-        for idx, local_performer in enumerate(selected_local_performers, start=1):
+        for local_performer in selected_local_performers:
             local_performer_name = local_performer["name"]
             performer_stash_id = self._get_stash_id(local_performer)
             if not performer_stash_id:
-                endpoint = self.config.get("stashboxEndpoint")
                 self.logger.warning(
                     f"Performer {local_performer_name} does not have a Stashbox ID for endpoint {endpoint}. Skipping..."
                 )
                 continue
-
             selected_local_performers_with_stash_ids.append(local_performer)
-            missing_performer_id = self.get_or_create_missing_performer(
-                local_performer, performer_stash_id
-            )
+            performer_pairs.append((local_performer, performer_stash_id))
 
+        total_local = len(performer_pairs)
+        self.logger.info(
+            f"Found {total_local} local performer(s) with stashbox ID; syncing performers to missing Stash..."
+        )
+
+        performer_stash_ids = [stash_id for _, stash_id in performer_pairs]
+        existing_by_stash_id = self._lookup_missing_performers_by_stash_ids(
+            performer_stash_ids
+        )
+
+        missing_performers_by_stash_id = {}
+        created_count = 0
+        updated_count = 0
+        unchanged_count = 0
+        last_log = self._clock()
+        for idx, (local_performer, performer_stash_id) in enumerate(
+            performer_pairs, start=1
+        ):
+            missing_performer_id, action = self._sync_missing_performer(
+                local_performer,
+                performer_stash_id,
+                existing_performer=existing_by_stash_id.get(performer_stash_id),
+            )
             missing_performers_by_stash_id[performer_stash_id] = missing_performer_id
+            if action == "created":
+                created_count += 1
+            elif action == "updated":
+                updated_count += 1
+            elif action == "unchanged":
+                unchanged_count += 1
             last_log = self._maybe_log_progress(
                 last_log,
-                f"Syncing performers to missing Stash: {idx}/{total_local} processed...",
+                f"Syncing performers to missing Stash: {idx}/{total_local} processed "
+                f"({created_count} created, {updated_count} updated, {unchanged_count} unchanged)...",
             )
 
-        performer_stash_ids = [
-            performer_stash_id
-            for local_performer in selected_local_performers_with_stash_ids
-            if (performer_stash_id := self._get_stash_id(local_performer))
-        ]
+        self.logger.info(
+            f"Performer sync complete: {created_count} created, "
+            f"{updated_count} updated, {unchanged_count} unchanged."
+        )
+
         self.logger.info(f"Querying scenes for {len(performer_stash_ids)} performer(s)...")
         scenes_by_performer = self.stashbox_client.query_scenes_by_performers(
             performer_stash_ids
@@ -469,6 +713,13 @@ class StashCompleter:
         missing_scenes = self.compare_scenes(
             local_scenes, existing_missing_scenes, filtered_stashbox_scenes
         )
+
+        if missing_scenes:
+            ensured_performers = self._ensure_performers_for_scenes(
+                missing_scenes,
+                known_missing_performers_by_stash_id=missing_performers_by_stash_id,
+            )
+            missing_performers_by_stash_id.update(ensured_performers)
 
         created_scenes_stash_ids = self._create_missing_scenes(
             missing_scenes,
@@ -924,7 +1175,11 @@ class StashCompleter:
         )
         return destroyed_count
 
-    def _ensure_performers_for_scenes(self, scenes: list) -> dict[str, int]:
+    def _ensure_performers_for_scenes(
+        self,
+        scenes: list,
+        known_missing_performers_by_stash_id: dict[str, int] | None = None,
+    ) -> dict[str, int]:
         """Create/find all performers referenced in scenes, returns {stash_id: missing_id} map."""
         unique_performers: list[tuple[str, dict]] = []
         seen_ids: set[str] = set()
@@ -936,41 +1191,122 @@ class StashCompleter:
                     seen_ids.add(performer_stash_id)
                     unique_performers.append((performer_stash_id, performer))
 
-        total = len(unique_performers)
-        if total == 0:
+        if not unique_performers:
             return {}
 
-        self.logger.info(f"Ensuring {total} unique performer(s) exist in missing Stash...")
         missing_performers_by_stash_id: dict[str, int] = {}
+        unknown_performers: list[tuple[str, dict]] = []
+        for performer_stash_id, performer in unique_performers:
+            known_id = (
+                known_missing_performers_by_stash_id.get(performer_stash_id)
+                if known_missing_performers_by_stash_id is not None
+                else None
+            )
+            if known_id is not None:
+                missing_performers_by_stash_id[performer_stash_id] = known_id
+            else:
+                unknown_performers.append((performer_stash_id, performer))
+
+        if not unknown_performers:
+            return missing_performers_by_stash_id
+
+        total = len(unknown_performers)
+        self.logger.info(f"Ensuring {total} unique performer(s) exist in missing Stash...")
+        existing_by_stash_id = self._lookup_missing_performers_by_stash_ids(
+            [performer_stash_id for performer_stash_id, _ in unknown_performers]
+        )
+
+        performers_to_create: list[tuple[str, dict]] = []
+        existing_count = 0
+        for performer_stash_id, performer in unknown_performers:
+            existing = existing_by_stash_id.get(performer_stash_id)
+            if existing is not None:
+                missing_performers_by_stash_id[performer_stash_id] = existing["id"]
+                existing_count += 1
+            else:
+                performers_to_create.append((performer_stash_id, performer))
+
+        local_by_stash_id: dict[str, dict[str, Any]] = {}
+        if performers_to_create:
+            local_by_stash_id = self._lookup_local_performers_by_stash_ids(
+                [performer_stash_id for performer_stash_id, _ in performers_to_create]
+            )
+
+        created_local_count = 0
+        created_stashbox_count = 0
+        processed = existing_count
         last_log = self._clock()
-        for idx, (performer_stash_id, performer) in enumerate(unique_performers, start=1):
-            self.logger.debug(
-                f"Checking performer {idx}/{total}: {performer.get('name', 'Unknown')} ({performer_stash_id})"
+        for create_idx, (performer_stash_id, performer) in enumerate(performers_to_create, start=1):
+            processed += 1
+            performer_name = performer.get("name", "Unknown")
+            stashbox_image_url = (
+                performer["images"][0].get("url") if performer.get("images") else None
             )
-            missing_id = self._get_or_create_missing_performer_from_stashbox(
-                performer, performer_stash_id
-            )
+            missing_id: int | None = None
+            local_performer = local_by_stash_id.get(performer_stash_id)
+            if local_performer is not None:
+                self.logger.debug(
+                    f"Creating missing performer {create_idx}/{total}: "
+                    f"{performer_name} ({performer_stash_id}) from local Stash"
+                )
+                missing_id, _ = self._sync_missing_performer(
+                    local_performer,
+                    performer_stash_id,
+                    existing_performer=None,
+                    fallback_image_url=stashbox_image_url,
+                )
+                if missing_id is not None:
+                    created_local_count += 1
+                else:
+                    self.logger.warning(
+                        f"Failed to create performer {performer_name} ({performer_stash_id}) "
+                        f"from local Stash; falling back to Stashbox data."
+                    )
+
+            if missing_id is None:
+                self.logger.debug(
+                    f"Creating missing performer {create_idx}/{total}: "
+                    f"{performer_name} ({performer_stash_id}) from Stashbox"
+                )
+                missing_id = self._get_or_create_missing_performer_from_stashbox(
+                    performer, performer_stash_id, existing_performer=None
+                )
+                if missing_id is not None:
+                    created_stashbox_count += 1
+
             if missing_id is not None:
                 missing_performers_by_stash_id[performer_stash_id] = missing_id
+
+            created_total = created_local_count + created_stashbox_count
             last_log = self._maybe_log_progress(
                 last_log,
-                f"Ensuring performers in missing Stash: {idx}/{total} checked...",
+                f"Ensuring performers in missing Stash: {processed}/{total} checked "
+                f"({existing_count} existing, {created_total} created)...",
             )
 
         self.logger.info(
-            f"Ensured {len(missing_performers_by_stash_id)}/{total} performer(s) in missing Stash."
+            f"Ensured {len(missing_performers_by_stash_id)}/{len(unique_performers)} "
+            f"performer(s) in missing Stash ({existing_count} existing, "
+            f"{created_local_count} created from local Stash, "
+            f"{created_stashbox_count} created from Stashbox)."
         )
         return missing_performers_by_stash_id
 
     def _get_or_create_missing_performer_from_stashbox(
-        self, stashbox_performer: dict, performer_stash_id: str
+        self,
+        stashbox_performer: dict,
+        performer_stash_id: str,
+        existing_performer: Any = _UNSET,
     ) -> int | None:
         """Find or create a performer in missing Stash from stashbox performer data."""
-        existing_performers = self.missing_stash_client.find_performers_by_stash_id(
-            performer_stash_id
-        )
-        if existing_performers:
-            return existing_performers[0]["id"]
+        if existing_performer is _UNSET:
+            existing_performers = self.missing_stash_client.find_performers_by_stash_id(
+                performer_stash_id
+            )
+            if existing_performers:
+                return existing_performers[0]["id"]
+        elif existing_performer is not None:
+            return existing_performer["id"]
 
         performer_name = stashbox_performer.get("name", "Unknown")
         image_url = None

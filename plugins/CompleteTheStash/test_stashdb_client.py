@@ -804,7 +804,10 @@ class TestCompleterAndLocalStashIntegration(unittest.TestCase):
         local_stash.find_scenes_paginated.return_value = []
 
         missing_stash = MagicMock()
-        missing_stash.find_performers_by_stash_id.return_value = [{"id": 10}]
+        missing_stash.find_performers_by_stash_ids.return_value = [
+            {"id": 10, "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}]},
+            {"id": 20, "stash_ids": [{"endpoint": "ep", "stash_id": "p2-sid"}]},
+        ]
         missing_stash.find_performer.return_value = {"id": 10, "scenes": []}
         missing_stash.find_scenes_paginated.return_value = []
 
@@ -982,9 +985,9 @@ class TestProgressAndDebugLogging(unittest.TestCase):
         local_stash = MagicMock()
         missing_stash = MagicMock()
 
-        def slow_find_performers(_sid):
+        def slow_create_performer(_data):
             clock.now += constants.PROGRESS_LOG_INTERVAL_SECONDS + 1.0
-            return [{"id": 10}]
+            return {"id": 10}
 
         def slow_find_scenes(_sid):
             clock.now += constants.PROGRESS_LOG_INTERVAL_SECONDS + 1.0
@@ -1002,7 +1005,8 @@ class TestProgressAndDebugLogging(unittest.TestCase):
                 return [{"id": 2, "title": "Dup", "stash_ids": [{"endpoint": "ep", "stash_id": "sc1"}]}] * per_page
             return []
 
-        missing_stash.find_performers_by_stash_id.side_effect = slow_find_performers
+        missing_stash.find_performers_by_stash_ids.return_value = []
+        missing_stash.create_performer.side_effect = slow_create_performer
         missing_stash.find_scenes_by_stash_id.side_effect = slow_find_scenes
         local_stash.find_scenes_paginated.side_effect = slow_local_pages
         local_stash.find_scenes_by_stash_ids.return_value = [
@@ -1031,13 +1035,13 @@ class TestProgressAndDebugLogging(unittest.TestCase):
         debug_msgs = [call.args[0] for call in fake_logger.debug.call_args_list]
 
         self.assertTrue(any("Ensuring 2 unique performer(s) exist" in m for m in info_msgs))
-        self.assertTrue(any("Ensuring performers in missing Stash: 1/2 checked..." in m for m in info_msgs))
+        self.assertTrue(any("Ensuring performers in missing Stash: 1/2 checked" in m for m in info_msgs))
         self.assertTrue(any("Creating up to 2 missing scene(s)..." in m for m in info_msgs))
         self.assertTrue(any("Creating missing scenes: 1/2 processed" in m for m in info_msgs))
         self.assertTrue(any("Cleaning up duplicate scenes from missing Stash" in m for m in info_msgs))
         self.assertTrue(any("Cleanup: checking missing Stash scenes" in m for m in info_msgs))
         self.assertTrue(any("Duplicate cleanup complete:" in m for m in info_msgs))
-        self.assertTrue(any("Checking performer 1/2:" in m for m in debug_msgs))
+        self.assertTrue(any("Creating missing performer 1/2:" in m for m in debug_msgs))
         self.assertTrue(any("Processing missing scene 1/2:" in m for m in debug_msgs))
 
     def test_v1_to_v2_non_destructive_migration_and_covering_index_plan(self) -> None:

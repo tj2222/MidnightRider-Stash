@@ -7,5 +7,6 @@ test_stash_e2e.py
 test_stashdb_client.py
 test_scene_provenance.py
 test_incremental_cleanup.py
+test_performer_sync.py
 .cache
 .cache/*

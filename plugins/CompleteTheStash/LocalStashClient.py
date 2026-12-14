@@ -5,7 +5,7 @@ from typing import Any
 import requests
 from stashapi.stashapp import StashInterface
 
-from constants import DEFAULT_IMAGE_FORMAT, LOCAL_STUDIOS_PER_PAGE
+from constants import DEFAULT_IMAGE_FORMAT, LOCAL_STUDIOS_PER_PAGE, REQUEST_TIMEOUT_SECONDS
 from graphql_queries import PERFORMER_FRAGMENT, SCENE_FRAGMENT, SCENE_UPDATED_FRAGMENT
 from stash_types import Performer, Scene, ServerConnection, Tag
 
@@ -15,6 +15,45 @@ class LocalStashClient:
         self.server_connection = server_connection
         self.local_stash = StashInterface(server_connection)
         self.logger = logger
+        self._image_session: requests.Session | None = None
+
+    def _get_image_session(self) -> requests.Session:
+        if self._image_session is None:
+            session = requests.Session()
+            cookie = self.server_connection.get("SessionCookie") or {}
+            if cookie.get("Name"):
+                session.cookies.set(
+                    cookie.get("Name"),
+                    cookie.get("Value"),
+                    domain=cookie.get("Domain"),
+                    path=cookie.get("Path"),
+                    secure=cookie.get("Secure"),
+                )
+            api_key = self.server_connection.get("apikey")
+            if api_key:
+                session.headers["ApiKey"] = api_key
+            self._image_session = session
+        return self._image_session
+
+    def download_performer_image(self, performer: Performer) -> str | None:
+        image_url = performer.get("image_path")
+        if not image_url:
+            return None
+        try:
+            response = self._get_image_session().get(image_url, timeout=REQUEST_TIMEOUT_SECONDS)
+            response.raise_for_status()
+
+            content_type = response.headers.get("Content-Type", "")
+            image_type = mimetypes.guess_extension(content_type)
+            image_type = image_type.lstrip(".") if image_type else DEFAULT_IMAGE_FORMAT
+
+            image_data = base64.b64encode(response.content).decode("utf-8")
+            data_url = f"data:image/{image_type};base64,{image_data}"
+            self.logger.debug(f"Downloaded image for performer {performer.get('name', 'Unknown')}")
+            return data_url
+        except requests.RequestException as e:
+            self.logger.error(f"Failed to download image for performer {performer.get('name', 'Unknown')}: {e!s}")
+            return None
 
     @staticmethod
     def create_with_server_connect(server_connection: ServerConnection, logger: Any) -> "LocalStashClient":
@@ -38,38 +77,18 @@ class LocalStashClient:
     def find_tag(self, tag_name: str) -> Tag | None:
         return self.local_stash.find_tag({"name": tag_name})
 
-    def find_performers(self, performer_filter: dict[str, Any], filter: dict[str, Any]) -> list[Performer]:
+    def find_performers(
+        self,
+        performer_filter: dict[str, Any],
+        filter: dict[str, Any],
+        include_images: bool = False,
+    ) -> list[Performer]:
         performers = self.local_stash.find_performers(performer_filter, filter)
-        # Download performer images using session cookie
-        if performers:
-            session = requests.Session()
-            cookie = self.server_connection.get("SessionCookie", {})
-            session.cookies.set(
-                cookie.get("Name"),
-                cookie.get("Value"),
-                domain=cookie.get("Domain"),
-                path=cookie.get("Path"),
-                secure=cookie.get("Secure"),
-            )
-
+        if include_images and performers:
             for performer in performers:
-                if "image_path" in performer:
-                    image_url = performer["image_path"]
-                    try:
-                        response = session.get(image_url)
-                        response.raise_for_status()
-
-                        content_type = response.headers.get("Content-Type", "")
-                        image_type = mimetypes.guess_extension(content_type)
-
-                        image_type = image_type.lstrip(".") if image_type else DEFAULT_IMAGE_FORMAT
-
-                        image_data = base64.b64encode(response.content).decode("utf-8")
-                        data_url = f"data:image/{image_type};base64,{image_data}"
-                        performer["image"] = data_url
-                        self.logger.debug(f"Downloaded image for performer {performer['name']}")
-                    except requests.RequestException as e:
-                        self.logger.error(f"Failed to download image for performer {performer['name']}: {e!s}")
+                data_url = self.download_performer_image(performer)
+                if data_url:
+                    performer["image"] = data_url
         return performers
 
     def find_scene_by_id(self, scene_id: int) -> Scene | None:
@@ -78,6 +97,42 @@ class LocalStashClient:
     def find_performer(self, performer_id: int) -> Performer | None:
         create = False
         return self.local_stash.find_performer(performer_id, create, PERFORMER_FRAGMENT)
+
+    def find_performers_by_stash_ids(self, endpoint: str, stash_ids: list[str]) -> list[Performer]:
+        """Find local performers matching any stash_id in `stash_ids` for `endpoint`."""
+        if not stash_ids:
+            return []
+        try:
+            return self.local_stash.find_performers(
+                {
+                    "stash_ids_endpoint": {
+                        "endpoint": endpoint,
+                        "stash_ids": stash_ids,
+                        "modifier": "EQUALS",
+                    }
+                }
+            )
+        except Exception as exc:
+            self.logger.warning(
+                f"Batch local performer stash_ids_endpoint query failed ({exc}); falling back to per-ID queries."
+            )
+            performers: list[Performer] = []
+            seen_ids: set[int | str] = set()
+            for sid in stash_ids:
+                for performer in self.local_stash.find_performers(
+                    {
+                        "stash_id_endpoint": {
+                            "stash_id": sid,
+                            "endpoint": endpoint,
+                            "modifier": "EQUALS",
+                        }
+                    }
+                ):
+                    performer_id = performer.get("id")
+                    if performer_id is not None and performer_id not in seen_ids:
+                        seen_ids.add(performer_id)
+                        performers.append(performer)
+            return performers
 
     def find_all_scenes(self) -> list[Scene]:
         return self.local_stash.find_scenes(fragment=SCENE_FRAGMENT)

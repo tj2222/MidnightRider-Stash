@@ -2,7 +2,12 @@ from typing import Any
 
 from stashapi.stashapp import StashInterface
 
-from graphql_queries import PERFORMER_FRAGMENT, SCENE_FRAGMENT, SCENE_PROVENANCE_FRAGMENT
+from graphql_queries import (
+    PERFORMER_FRAGMENT,
+    PERFORMER_SYNC_FRAGMENT,
+    SCENE_FRAGMENT,
+    SCENE_PROVENANCE_FRAGMENT,
+)
 from stash_types import Performer, Scene, Studio, Tag
 
 
@@ -20,17 +25,25 @@ class MissingStashClient:
             }
         )
         self.logger = logger
+        self._tag_cache: dict[str, Tag] = {}
 
     def get_configuration(self) -> dict[str, Any]:
         return self.missing_stash.get_configuration()
 
     def get_or_create_tag(self, tag_name: str) -> Tag:
+        cache_key = tag_name.casefold()
+        cached_tag = self._tag_cache.get(cache_key)
+        if cached_tag is not None:
+            return cached_tag
+
         # Use create=False first to avoid stashapi's info-level logging on creation
         tag = self.missing_stash.find_tag({"name": tag_name}, create=False)
+        if not tag:
+            self.logger.debug(f"Could not find tag with name='{tag_name}', creating")
+            tag = self.missing_stash.create_tag({"name": tag_name})
         if tag:
-            return tag
-        self.logger.debug(f"Could not find tag with name='{tag_name}', creating")
-        return self.missing_stash.create_tag({"name": tag_name})
+            self._tag_cache[cache_key] = tag
+        return tag
 
     def create_scene(self, scene_data: dict[str, Any]) -> Scene | None:
         return self.missing_stash.create_scene(scene_data)
@@ -106,8 +119,37 @@ class MissingStashClient:
                     "endpoint": self.stash_db_endpoint,
                     "modifier": "EQUALS",
                 }
-            }
+            },
+            fragment=PERFORMER_SYNC_FRAGMENT,
         )
+
+    def find_performers_by_stash_ids(self, stash_ids: list[str]) -> list[Performer]:
+        if not stash_ids:
+            return []
+        try:
+            return self.missing_stash.find_performers(
+                {
+                    "stash_ids_endpoint": {
+                        "endpoint": self.stash_db_endpoint,
+                        "stash_ids": stash_ids,
+                        "modifier": "EQUALS",
+                    }
+                },
+                fragment=PERFORMER_SYNC_FRAGMENT,
+            )
+        except Exception as exc:
+            self.logger.warning(
+                f"Batch performer stash_ids_endpoint query failed ({exc}); falling back to per-ID queries."
+            )
+            performers: list[Performer] = []
+            seen_ids: set[int | str] = set()
+            for sid in stash_ids:
+                for performer in self.find_performers_by_stash_id(sid):
+                    performer_id = performer.get("id")
+                    if performer_id is not None and performer_id not in seen_ids:
+                        seen_ids.add(performer_id)
+                        performers.append(performer)
+            return performers
 
     def find_all_scenes(self) -> list[Scene]:
         return self.missing_stash.find_scenes(fragment=SCENE_FRAGMENT)

@@ -409,7 +409,7 @@ def test_multi_performer_scene(
     # Verify scene was created
     verify_scene_exists(missing_stash_instance, scene)
 
-    # Query scene with explicit fragment to verify performer count
+    # Query scene with explicit fragment to verify both performers are attached
     scenes = missing_stash_instance.find_scenes(
         {
             "stash_id_endpoint": {
@@ -423,9 +423,12 @@ def test_multi_performer_scene(
     assert len(scenes) == 1
     created_scene = scenes[0]
 
-    # Verify only the tracked performer is attached to the scene
-    assert len(created_scene["performers"]) == 1
-    assert created_scene["performers"][0]["name"] == performer_tracked.name
+    # Verify both the tracked performer and co-star are attached to the scene
+    assert len(created_scene["performers"]) == 2
+    assert {p["name"] for p in created_scene["performers"]} == {
+        performer_tracked.name,
+        performer_not_tracked.name,
+    }
 
 
 def test_performer_without_stash_id(

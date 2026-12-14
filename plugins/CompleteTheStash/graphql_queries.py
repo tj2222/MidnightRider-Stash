@@ -18,6 +18,17 @@ scenes {
 }
 """
 
+# Lightweight performer fragment for bulk lookup and sync freshness checks
+PERFORMER_SYNC_FRAGMENT = """
+id
+name
+updated_at
+stash_ids {
+    stash_id
+    endpoint
+}
+"""
+
 # Scene fragment for finding scenes by stash_id
 SCENE_FRAGMENT = "id title stash_ids { stash_id endpoint }"
 

@@ -321,7 +321,10 @@ class TestStashCompleterProvenanceWorkflows(unittest.TestCase):
 
         missing_stash = self._base_missing_mock({"4K": 11, "cts_performer": 901})
         missing_stash.find_scenes_by_stash_id.side_effect = [[], [{"id": 999}]]
-        missing_stash.find_performers_by_stash_id.side_effect = [[{"id": 10}], [{"id": 20}]]
+        missing_stash.find_performers_by_stash_ids.return_value = [
+            {"id": 10, "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}]},
+            {"id": 20, "stash_ids": [{"endpoint": "ep", "stash_id": "p2-sid"}]},
+        ]
         missing_stash.find_performer.side_effect = [
             {"id": 10, "scenes": []},
             {"id": 20, "scenes": []},
