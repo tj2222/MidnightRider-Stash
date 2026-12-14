@@ -1105,7 +1105,7 @@ class TestProgressAndDebugLogging(unittest.TestCase):
 
             with StashboxCache(db_path) as cache:
                 version = cache._conn.execute("PRAGMA user_version").fetchone()[0]
-                self.assertEqual(version, 2)
+                self.assertEqual(version, 3)
 
                 indexes = {
                     row[0]
@@ -1115,6 +1115,7 @@ class TestProgressAndDebugLogging(unittest.TestCase):
                 }
                 self.assertIn("idx_scene_entities_scene_cov", indexes)
                 self.assertNotIn("idx_scene_entities_scene", indexes)
+                self.assertNotIn("idx_scene_entities_lookup", indexes)
 
                 scenes = cache.get_scenes_for_entities("https://stashdb.org/graphql", "studio", ["st1"])
                 self.assertEqual([s["id"] for s in scenes["st1"]], ["s-v1"])
@@ -1143,6 +1144,143 @@ class TestProgressAndDebugLogging(unittest.TestCase):
                 plan_details = " | ".join(row["detail"] for row in plan_rows)
                 self.assertIn("idx_scene_entities_scene_cov", plan_details)
                 self.assertIn("endpoint=? AND scene_id=?", plan_details)
+
+    def test_v2_to_v3_migration_pragmas_pk_lookup_and_skip_unchanged_scenes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "legacy_v2.sqlite"
+            ep = "https://stashdb.org/graphql"
+            scene_v2 = make_scene("s-v2", "2026-12-13T10:00:00Z", performer_ids=["p1"], studio_id="st1")
+
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE scenes (
+                    endpoint TEXT NOT NULL,
+                    scene_id TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    data_json TEXT NOT NULL,
+                    PRIMARY KEY (endpoint, scene_id)
+                );
+                CREATE TABLE scene_entities (
+                    endpoint TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    scene_id TEXT NOT NULL,
+                    PRIMARY KEY (endpoint, entity_type, entity_id, scene_id)
+                );
+                CREATE INDEX idx_scene_entities_lookup ON scene_entities (endpoint, entity_type, entity_id);
+                CREATE INDEX idx_scene_entities_scene_cov ON scene_entities (endpoint, scene_id, entity_type, entity_id);
+                CREATE TABLE entity_sync (
+                    endpoint TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    synced_up_to TEXT NOT NULL,
+                    checked_at REAL NOT NULL,
+                    full_synced_at REAL NOT NULL,
+                    PRIMARY KEY (endpoint, entity_type, entity_id)
+                );
+                CREATE TABLE metadata_cache (
+                    endpoint TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    cache_key TEXT NOT NULL,
+                    value_json TEXT NOT NULL,
+                    cached_at REAL NOT NULL,
+                    PRIMARY KEY (endpoint, category, cache_key)
+                );
+                PRAGMA user_version = 2;
+                """
+            )
+            conn.execute(
+                "INSERT INTO scenes VALUES (?, ?, ?, ?)",
+                (ep, "s-v2", "2026-12-13T10:00:00Z", json.dumps(scene_v2)),
+            )
+            conn.execute(
+                "INSERT INTO scene_entities VALUES (?, ?, ?, ?)",
+                (ep, "studio", "st1", "s-v2"),
+            )
+            conn.execute(
+                "INSERT INTO entity_sync VALUES (?, ?, ?, ?, ?, ?)",
+                (ep, "studio", "st1", "2026-12-13T10:00:00Z", 100.0, 100.0),
+            )
+            conn.execute(
+                "INSERT INTO metadata_cache VALUES (?, ?, ?, ?, ?)",
+                (ep, "tag_id", "test", json.dumps("t-1"), 100.0),
+            )
+            conn.commit()
+            conn.close()
+
+            with StashboxCache(db_path) as cache:
+                self.assertEqual(cache._conn.execute("PRAGMA user_version").fetchone()[0], 3)
+                indexes = {
+                    row[0]
+                    for row in cache._conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'index'"
+                    ).fetchall()
+                }
+                self.assertNotIn("idx_scene_entities_lookup", indexes)
+                self.assertIn("idx_scene_entities_scene_cov", indexes)
+
+                # WAL pragmas verified
+                self.assertEqual(cache._conn.execute("PRAGMA synchronous").fetchone()[0], 1)
+                self.assertEqual(cache._conn.execute("PRAGMA cache_size").fetchone()[0], -32000)
+                self.assertEqual(cache._conn.execute("PRAGMA temp_store").fetchone()[0], 2)
+
+                # Legacy v2 data preserved non-destructively
+                self.assertEqual(
+                    [s["id"] for s in cache.get_scenes_for_entities(ep, "studio", ["st1"])["st1"]],
+                    ["s-v2"],
+                )
+                hit, meta_val = cache.get_metadata(ep, "tag_id", "test", 99999.0, 100.0)
+                self.assertTrue(hit)
+                self.assertEqual(meta_val, "t-1")
+
+                # PK-based lookup (without DISTINCT) avoids full-endpoint scan
+                pk_plan_rows = cache._conn.execute(
+                    """
+                    EXPLAIN QUERY PLAN
+                    SELECT entity_id, scene_id
+                    FROM scene_entities
+                    WHERE endpoint = ? AND entity_type = ? AND entity_id IN (?)
+                    """,
+                    (ep, "performer", "p1"),
+                ).fetchall()
+                pk_plan = " | ".join(row["detail"] for row in pk_plan_rows)
+                self.assertIn("sqlite_autoindex_scene_entities_1", pk_plan)
+                self.assertIn("endpoint=? AND entity_type=? AND entity_id=?", pk_plan)
+
+                # Skip unchanged scenes + self-heal missing entity link + update changed + prune removed
+                # 1) Legacy s-v2 is missing ('performer', 'p1', 's-v2') link, and sentinel proves unchanged data_json isn't rewritten
+                with cache._conn:
+                    sentinel_json = json.dumps({**scene_v2, "_sentinel": "untouched"})
+                    cache._conn.execute(
+                        "UPDATE scenes SET data_json = ? WHERE endpoint = ? AND scene_id = ?",
+                        (sentinel_json, ep, "s-v2"),
+                    )
+                scene_changed = make_scene("s-chg", "2026-12-13T11:00:00Z", performer_ids=["p1"], studio_id="st1")
+                cache.replace_entities_scenes(
+                    ep, "performer", ["p1"], [scene_v2, scene_changed], "2026-12-13T11:00:00Z", 200.0
+                )
+                p1_scenes = {s["id"]: s for s in cache.get_scenes_for_entities(ep, "performer", ["p1"])["p1"]}
+                self.assertEqual(set(p1_scenes.keys()), {"s-v2", "s-chg"})
+                self.assertEqual(p1_scenes["s-v2"].get("_sentinel"), "untouched")
+
+                # 2) Bumping updated_at rewrites scene_changed; removing s-v2 prunes it
+                scene_changed_v2 = make_scene(
+                    "s-chg", "2026-12-13T12:00:00Z", performer_ids=["p1"], studio_id="st2"
+                )
+                scene_changed_v2["title"] = "Updated Title"
+                cache.replace_entities_scenes(
+                    ep, "performer", ["p1"], [scene_changed_v2], "2026-12-13T12:00:00Z", 300.0
+                )
+                p1_scenes_after = cache.get_scenes_for_entities(ep, "performer", ["p1"])["p1"]
+                self.assertEqual([s["id"] for s in p1_scenes_after], ["s-chg"])
+                self.assertEqual(p1_scenes_after[0]["title"], "Updated Title")
+                # s-v2 still belongs to st1 (which is in entity_sync) so st1 link stays intact,
+                # while p1 link to s-v2 was removed
+                self.assertEqual(
+                    [s["id"] for s in cache.get_scenes_for_entities(ep, "studio", ["st1"])["st1"]],
+                    ["s-v2"],
+                )
 
 
 if __name__ == "__main__":
