@@ -102,6 +102,10 @@ class LocalStashClient:
                 fragment="id name stash_ids { stash_id endpoint }",
             )
             studios.extend(result)
+            self.logger.debug(
+                f"Local Stash find_studios_by_tags: page {page} returned {len(result)} studio(s) "
+                f"({len(studios)} total)."
+            )
             if len(result) < LOCAL_STUDIOS_PER_PAGE:
                 break
             page += 1

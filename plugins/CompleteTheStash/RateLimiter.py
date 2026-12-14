@@ -19,11 +19,13 @@ class SlidingWindowRateLimiter:
         window_seconds: float = STASHDB_RATE_LIMIT_WINDOW_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
+        on_wait: Callable[[float], None] | None = None,
     ) -> None:
         self.max_requests = max_requests
         self.window_seconds = window_seconds
         self._clock = clock
         self._sleeper = sleeper
+        self._on_wait = on_wait
         self._timestamps: deque[float] = deque()
         self._lock = threading.Lock()
 
@@ -46,4 +48,6 @@ class SlidingWindowRateLimiter:
                 wait_time = (self._timestamps[0] + self.window_seconds) - now
 
             if wait_time > 0:
+                if self._on_wait is not None:
+                    self._on_wait(wait_time)
                 self._sleeper(wait_time)

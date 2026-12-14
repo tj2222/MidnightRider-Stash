@@ -16,8 +16,11 @@ from constants import (
     CACHE_GLOBAL_OPTIMISTIC_WINDOW_SECONDS,
     CACHE_METADATA_TTL_SECONDS,
     MAX_RETRIES,
+    PROGRESS_LOG_INTERVAL_SECONDS,
     REQUEST_TIMEOUT_SECONDS,
+    STASHDB_MAX_REQUESTS_PER_MINUTE,
     STASHDB_MULTI_ID_CHUNK_SIZE,
+    STASHDB_RATE_LIMIT_WINDOW_SECONDS,
     STASHDB_SCENES_PER_PAGE,
     STASHDB_TAGS_PER_PAGE,
     USER_AGENT,
@@ -176,7 +179,14 @@ class StashDbClient(StashboxClient):
         self.api_key = api_key
         self._cache = cache
         self._rate_limiter = (
-            rate_limiter if rate_limiter is not None else SlidingWindowRateLimiter()
+            rate_limiter
+            if rate_limiter is not None
+            else SlidingWindowRateLimiter(
+                on_wait=lambda wait: logger.info(
+                    f"StashDB rate limit reached ({STASHDB_MAX_REQUESTS_PER_MINUTE} req/"
+                    f"{int(STASHDB_RATE_LIMIT_WINDOW_SECONDS)}s); waiting {wait:.1f}s before next request..."
+                )
+            )
         )
         self._session = session if session is not None else requests.Session()
         self._wall_clock = wall_clock
@@ -213,7 +223,9 @@ class StashDbClient(StashboxClient):
                 now,
             )
             if hit:
+                logger.debug(f"StashDB cache hit (studio_image) for {studio_stash_id}.")
                 return cached_url
+            logger.debug(f"StashDB cache miss (studio_image) for {studio_stash_id}; querying StashDB...")
 
         result = self._gql_query(FIND_STUDIO_QUERY, {"id": studio_stash_id})
         if result:
@@ -276,7 +288,12 @@ class StashDbClient(StashboxClient):
                 now,
             )
             if hit:
+                logger.debug(
+                    f"StashDB cache hit (studio_children) for {studio_stash_id}: "
+                    f"{len(cached_children)} child studio(s)."
+                )
                 return cached_children
+            logger.debug(f"StashDB cache miss (studio_children) for {studio_stash_id}; querying StashDB...")
 
         query = """
             query FindStudio($id: ID!) {
@@ -313,7 +330,9 @@ class StashDbClient(StashboxClient):
                 now,
             )
             if hit:
+                logger.debug(f"StashDB cache hit (tag_id) for '{tag_name}': {cached_tag_id}.")
                 return cached_tag_id
+            logger.debug(f"StashDB cache miss (tag_id) for '{tag_name}'; querying StashDB...")
 
         query = """
             query QueryTags($name: String!, $per_page: Int!) {
@@ -366,9 +385,18 @@ class StashDbClient(StashboxClient):
             result: dict[str, list[dict[str, Any]]] = {eid: [] for eid in unique_ids}
             seen_per_entity: dict[str, set[str]] = {eid: set() for eid in unique_ids}
             wanted = set(unique_ids)
-            for chunk in _chunks(unique_ids, STASHDB_MULTI_ID_CHUNK_SIZE):
+            chunks = _chunks(unique_ids, STASHDB_MULTI_ID_CHUNK_SIZE)
+            logger.info(
+                f"StashDB {entity_type} query: {len(unique_ids)} ID(s) across "
+                f"{len(chunks)} chunk(s) (cache disabled)."
+            )
+            last_chunk_info = self._wall_clock()
+            for chunk_idx, chunk in enumerate(chunks, start=1):
+                context = f"{entity_type} chunk {chunk_idx}/{len(chunks)}"
+                logger.debug(f"StashDB {context}: querying {len(chunk)} ID(s)...")
                 chunk_scenes = self._paginate_scenes_input(
-                    {filter_key: {"value": chunk, "modifier": "INCLUDES"}}
+                    {filter_key: {"value": chunk, "modifier": "INCLUDES"}},
+                    context=context,
                 )
                 if not chunk_scenes:
                     continue
@@ -378,6 +406,18 @@ class StashDbClient(StashboxClient):
                         if eid in wanted and scene_id and scene_id not in seen_per_entity[eid]:
                             seen_per_entity[eid].add(scene_id)
                             result[eid].append(scene)
+                logger.debug(f"StashDB {context}: collected {len(chunk_scenes)} scene(s).")
+                if len(chunks) > 1:
+                    now = self._wall_clock()
+                    if (
+                        now - last_chunk_info >= PROGRESS_LOG_INTERVAL_SECONDS
+                        or chunk_idx == len(chunks)
+                    ):
+                        logger.info(
+                            f"StashDB {entity_type} query: completed chunk "
+                            f"{chunk_idx}/{len(chunks)} ({len(chunk_scenes)} scene(s) in chunk)."
+                        )
+                        last_chunk_info = now
             return result
 
         now = self._wall_clock()
@@ -394,10 +434,21 @@ class StashDbClient(StashboxClient):
             elif (now - state.checked_at) >= CACHE_COOLDOWN_SECONDS:
                 delta_ids.append(eid)
 
+        fresh_count = len(unique_ids) - len(full_sync_ids) - len(delta_ids)
+        logger.info(
+            f"StashDB {entity_type} sync: {len(unique_ids)} total "
+            f"({fresh_count} fresh/cached, {len(full_sync_ids)} full sync, {len(delta_ids)} delta sync)."
+        )
+
         # Step A: Full sync for new or expired entities
-        for chunk in _chunks(full_sync_ids, STASHDB_MULTI_ID_CHUNK_SIZE):
+        full_chunks = _chunks(full_sync_ids, STASHDB_MULTI_ID_CHUNK_SIZE)
+        last_chunk_info = self._wall_clock()
+        for chunk_idx, chunk in enumerate(full_chunks, start=1):
+            context = f"full sync {entity_type} chunk {chunk_idx}/{len(full_chunks)}"
+            logger.debug(f"StashDB {context}: querying {len(chunk)} ID(s)...")
             chunk_scenes = self._paginate_scenes_input(
-                {filter_key: {"value": chunk, "modifier": "INCLUDES"}}
+                {filter_key: {"value": chunk, "modifier": "INCLUDES"}},
+                context=context,
             )
             if chunk_scenes is None:
                 logger.error(f"Full sync failed for {entity_type} chunk {chunk}.")
@@ -409,6 +460,18 @@ class StashDbClient(StashboxClient):
             self._cache.replace_entities_scenes(
                 self.endpoint, entity_type, chunk, chunk_scenes, watermark, now
             )
+            logger.debug(f"StashDB {context}: cached {len(chunk_scenes)} scene(s).")
+            if len(full_chunks) > 1:
+                current_time = self._wall_clock()
+                if (
+                    current_time - last_chunk_info >= PROGRESS_LOG_INTERVAL_SECONDS
+                    or chunk_idx == len(full_chunks)
+                ):
+                    logger.info(
+                        f"StashDB full sync ({entity_type}): completed chunk "
+                        f"{chunk_idx}/{len(full_chunks)} ({len(chunk_scenes)} scene(s) in chunk)."
+                    )
+                    last_chunk_info = current_time
 
         # Step B: Gated global optimistic check for delta-due entities
         uncovered_delta_ids = list(delta_ids)
@@ -416,7 +479,12 @@ class StashDbClient(StashboxClient):
             oldest_checked_at = min(
                 sync_states[eid].checked_at for eid in uncovered_delta_ids
             )
-            if (now - oldest_checked_at) <= CACHE_GLOBAL_OPTIMISTIC_WINDOW_SECONDS:
+            age_seconds = now - oldest_checked_at
+            if age_seconds <= CACHE_GLOBAL_OPTIMISTIC_WINDOW_SECONDS:
+                logger.debug(
+                    f"StashDB global optimistic check ({entity_type}): oldest sync is "
+                    f"{age_seconds / 60:.1f}m old; querying latest {STASHDB_SCENES_PER_PAGE} updated scenes..."
+                )
                 page_result = self._fetch_scenes_page(
                     {
                         "sort": "UPDATED_AT",
@@ -442,6 +510,11 @@ class StashDbClient(StashboxClient):
                     )
                     newest_on_page = _max_updated_timestamp(global_scenes)
                     oldest_on_page = _min_updated_timestamp(global_scenes)
+                    logger.debug(
+                        f"StashDB global optimistic check ({entity_type}): fetched "
+                        f"{len(global_scenes)}/{total_count} global scene(s), "
+                        f"oldest={oldest_on_page}, newest={newest_on_page}."
+                    )
                     covered = self._cache.apply_global_update(
                         self.endpoint,
                         relevant_scenes,
@@ -456,18 +529,42 @@ class StashDbClient(StashboxClient):
                         for eid in uncovered_delta_ids
                         if (entity_type, eid) not in covered
                     ]
+                    if not uncovered_delta_ids:
+                        logger.info(
+                            f"StashDB global optimistic check hit: {len(relevant_scenes)} relevant scene(s) updated; "
+                            f"covered all {len(delta_ids)} {entity_type}(s)."
+                        )
+                    else:
+                        logger.info(
+                            f"StashDB global optimistic check covered "
+                            f"{len(delta_ids) - len(uncovered_delta_ids)}/{len(delta_ids)} {entity_type}(s); "
+                            f"falling back to filtered delta sync for {len(uncovered_delta_ids)}."
+                        )
+            else:
+                logger.debug(
+                    f"StashDB skipping global optimistic check ({entity_type}): oldest sync is "
+                    f"{age_seconds / 3600:.1f}h old (> {CACHE_GLOBAL_OPTIMISTIC_WINDOW_SECONDS / 3600:.0f}h window)."
+                )
 
         # Step C: Batched filtered incremental fallback for any uncovered entities
-        for chunk in _chunks(uncovered_delta_ids, STASHDB_MULTI_ID_CHUNK_SIZE):
+        delta_chunks = _chunks(uncovered_delta_ids, STASHDB_MULTI_ID_CHUNK_SIZE)
+        last_chunk_info = self._wall_clock()
+        for chunk_idx, chunk in enumerate(delta_chunks, start=1):
             watermarks = [
                 parse_iso_timestamp(sync_states[eid].synced_up_to)
                 for eid in chunk
                 if sync_states[eid].synced_up_to
             ]
             chunk_watermark = min(watermarks) if watermarks else None
+            context = f"delta sync {entity_type} chunk {chunk_idx}/{len(delta_chunks)}"
+            logger.debug(
+                f"StashDB {context}: querying {len(chunk)} ID(s) since "
+                f"{chunk_watermark.isoformat() if chunk_watermark else 'beginning'}..."
+            )
             chunk_scenes = self._paginate_scenes_input(
                 {filter_key: {"value": chunk, "modifier": "INCLUDES"}},
                 stop_before=chunk_watermark,
+                context=context,
             )
             if chunk_scenes is None:
                 logger.error(f"Delta sync failed for {entity_type} chunk {chunk}.")
@@ -477,7 +574,22 @@ class StashDbClient(StashboxClient):
             self._cache.apply_delta_scenes(
                 self.endpoint, entity_type, chunk, chunk_scenes, new_watermark, now
             )
+            logger.debug(f"StashDB {context}: upserted {len(chunk_scenes)} scene(s).")
+            if len(delta_chunks) > 1:
+                current_time = self._wall_clock()
+                if (
+                    current_time - last_chunk_info >= PROGRESS_LOG_INTERVAL_SECONDS
+                    or chunk_idx == len(delta_chunks)
+                ):
+                    logger.info(
+                        f"StashDB delta sync ({entity_type}): completed chunk "
+                        f"{chunk_idx}/{len(delta_chunks)} ({len(chunk_scenes)} scene(s) in chunk)."
+                    )
+                    last_chunk_info = current_time
 
+        logger.debug(
+            f"StashDB {entity_type} sync finished; returning cached scenes for {len(unique_ids)} {entity_type}(s)."
+        )
         return self._cache.get_scenes_for_entities(
             self.endpoint, entity_type, unique_ids
         )
@@ -497,10 +609,13 @@ class StashDbClient(StashboxClient):
         self,
         base_input: dict[str, Any],
         stop_before: datetime | None = None,
+        context: str = "",
     ) -> list[dict[str, Any]] | None:
         scenes: list[dict[str, Any]] = []
         page = 1
         total_scenes: int | None = None
+        label = context or "query"
+        last_info_log = self._wall_clock()
         while True:
             page_input = {
                 **base_input,
@@ -517,9 +632,23 @@ class StashDbClient(StashboxClient):
             if total_scenes is None:
                 total_scenes = count
             if not page_scenes:
+                logger.debug(
+                    f"StashDB {label}: page {page} returned 0 scenes ({len(scenes)}/{total_scenes} fetched)."
+                )
                 break
 
             scenes.extend(page_scenes)
+            logger.debug(
+                f"StashDB {label}: page {page} returned {len(page_scenes)} scene(s) "
+                f"({len(scenes)}/{total_scenes} fetched)."
+            )
+            current_time = self._wall_clock()
+            if current_time - last_info_log >= PROGRESS_LOG_INTERVAL_SECONDS:
+                logger.info(
+                    f"StashDB {label}: page {page} — {len(scenes)}/{total_scenes} scene(s) fetched so far..."
+                )
+                last_info_log = current_time
+
             if len(scenes) >= total_scenes:
                 break
 
@@ -527,6 +656,10 @@ class StashDbClient(StashboxClient):
                 scene.get("updated") and parse_iso_timestamp(scene["updated"]) < stop_before
                 for scene in page_scenes
             ):
+                logger.debug(
+                    f"StashDB {label}: reached watermark {stop_before.isoformat()} on page {page}; "
+                    "stopping pagination."
+                )
                 break
 
             page += 1

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import copy
 import datetime
+import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from constants import LOCAL_SCENES_PER_PAGE, PERFORMERS_PER_PAGE
+from constants import LOCAL_SCENES_PER_PAGE, PERFORMERS_PER_PAGE, PROGRESS_LOG_INTERVAL_SECONDS
 
 if TYPE_CHECKING:
     from LocalStashClient import LocalStashClient
@@ -20,12 +22,21 @@ class StashCompleter:
         stashbox_client: StashboxClient,
         local_stash_client: LocalStashClient,
         missing_stash_client: MissingStashClient,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.stashbox_client = stashbox_client
         self.local_stash_client = local_stash_client
         self.missing_stash_client = missing_stash_client
         self.config = config
         self.logger = logger
+        self._clock = clock
+
+    def _maybe_log_progress(self, last_log: float, message: str) -> float:
+        now = self._clock()
+        if now - last_log >= PROGRESS_LOG_INTERVAL_SECONDS:
+            self.logger.info(message)
+            return now
+        return last_log
 
     def _get_stash_id(self, item: dict) -> str | None:
         """Extract stash_id from an item's stash_ids for the configured endpoint."""
@@ -225,6 +236,10 @@ class StashCompleter:
             filter = {"page": page, "per_page": PERFORMERS_PER_PAGE}
             result = self.local_stash_client.find_performers(performer_filter, filter)
             performers.extend(result)
+            self.logger.debug(
+                f"Local Stash find_performers: page {page} returned {len(result)} performer(s) "
+                f"({len(performers)} total)."
+            )
             if len(result) < PERFORMERS_PER_PAGE:
                 break
             page += 1
@@ -236,7 +251,12 @@ class StashCompleter:
         selected_local_performers_with_stash_ids = []
         missing_performers_by_stash_id = {}
 
-        for local_performer in selected_local_performers:
+        total_local = len(selected_local_performers)
+        self.logger.info(
+            f"Found {total_local} local performer(s); syncing performers to missing Stash..."
+        )
+        last_log = self._clock()
+        for idx, local_performer in enumerate(selected_local_performers, start=1):
             local_performer_name = local_performer["name"]
             performer_stash_id = self._get_stash_id(local_performer)
             if not performer_stash_id:
@@ -252,24 +272,38 @@ class StashCompleter:
             )
 
             missing_performers_by_stash_id[performer_stash_id] = missing_performer_id
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Syncing performers to missing Stash: {idx}/{total_local} processed...",
+            )
 
         performer_stash_ids = [
             performer_stash_id
             for local_performer in selected_local_performers_with_stash_ids
             if (performer_stash_id := self._get_stash_id(local_performer))
         ]
+        self.logger.info(f"Querying scenes for {len(performer_stash_ids)} performer(s)...")
         scenes_by_performer = self.stashbox_client.query_scenes_by_performers(
             performer_stash_ids
         )
 
-        for local_performer in selected_local_performers_with_stash_ids:
+        total_with_id = len(selected_local_performers_with_stash_ids)
+        last_log = self._clock()
+        for idx, local_performer in enumerate(selected_local_performers_with_stash_ids, start=1):
             performer_stash_id = self._get_stash_id(local_performer)
+            self.logger.debug(
+                f"Processing performer {idx}/{total_with_id}: {local_performer['name']}"
+            )
             self.process_performer(
                 local_performer["id"],
                 missing_performers_by_stash_id,
                 stashbox_scenes=scenes_by_performer.get(performer_stash_id)
                 if performer_stash_id
                 else None,
+            )
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Processed {idx}/{total_with_id} performer(s)...",
             )
 
         self._cleanup_duplicate_missing_scenes()
@@ -329,12 +363,16 @@ class StashCompleter:
             if not scene["tags"]:
                 filtered.append(scene)
             else:
-                self.logger.debug(f"Scene ID: {scene['id']}")
-                self.logger.debug(f"Scene title: {scene['title']}")
-                self.logger.debug(f"Scene tags: {scene['tags']}")
-                self.logger.debug(f"Exclude tags: {exclude_tags}")
+                self.logger.trace(f"Scene ID: {scene['id']}")
+                self.logger.trace(f"Scene title: {scene['title']}")
+                self.logger.trace(f"Scene tags: {scene['tags']}")
+                self.logger.trace(f"Exclude tags: {exclude_tags}")
                 if not any(tag["name"] in exclude_tags for tag in scene["tags"]):
                     filtered.append(scene)
+        self.logger.debug(
+            f"Filtered {len(stashbox_scenes)} scene(s) to {len(filtered)} "
+            f"(excluded {len(stashbox_scenes) - len(filtered)} by tags {exclude_tags})."
+        )
         return filtered
 
     def _destroy_obsolete_scenes(
@@ -366,15 +404,31 @@ class StashCompleter:
         self, missing_scenes, missing_performers_by_stash_id: dict[str, int]
     ) -> list[str]:
         total_scenes = len(missing_scenes)
-        created_ids = []
-        for scene in missing_scenes:
+        if total_scenes == 0:
+            return []
+
+        self.logger.info(f"Creating up to {total_scenes} missing scene(s)...")
+        created_ids: list[str] = []
+        skipped_count = 0
+        last_log = self._clock()
+        for idx, scene in enumerate(missing_scenes, start=1):
             stash_id = scene["id"]
+            self.logger.debug(
+                f"Processing missing scene {idx}/{total_scenes}: '{scene['title']}' ({stash_id})"
+            )
 
             # Check if scene already exists by stash_id (handles orphaned scenes not linked to performer)
             existing_scenes = self.missing_stash_client.find_scenes_by_stash_id(stash_id)
             if existing_scenes:
                 self.logger.debug(
                     f"Scene {scene['title']} already exists with stash_id {stash_id}. Skipping..."
+                )
+                skipped_count += 1
+                self.logger.progress(idx / total_scenes)
+                last_log = self._maybe_log_progress(
+                    last_log,
+                    f"Creating missing scenes: {idx}/{total_scenes} processed "
+                    f"({len(created_ids)} created, {skipped_count} skipped)...",
                 )
                 continue
             parent_studio_id = None
@@ -409,8 +463,12 @@ class StashCompleter:
                     f"Scene {scene['title']} (ID: {created_scene_id}) created"
                 )
                 created_ids.append(scene["id"])
-                progress = len(created_ids) / total_scenes
-                self.logger.progress(progress)
+            self.logger.progress(idx / total_scenes)
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Creating missing scenes: {idx}/{total_scenes} processed "
+                f"({len(created_ids)} created, {skipped_count} skipped)...",
+            )
         return created_ids
 
     def _log_performer_summary(
@@ -437,10 +495,12 @@ class StashCompleter:
 
         Uses pagination to avoid loading all scenes into memory at once.
         """
+        self.logger.info("Cleaning up duplicate scenes from missing Stash...")
         # Build set of local scene stash_ids using pagination
         self.logger.debug("Building set of local scene stash IDs...")
         local_scene_stash_ids: set[str] = set()
         page = 1
+        last_log = self._clock()
         while True:
             local_scenes_batch = self.local_stash_client.find_scenes_paginated(page, LOCAL_SCENES_PER_PAGE)
             if not local_scenes_batch:
@@ -449,6 +509,15 @@ class StashCompleter:
                 stash_id = self._get_stash_id(scene)
                 if stash_id:
                     local_scene_stash_ids.add(stash_id)
+            self.logger.debug(
+                f"Cleanup: local Stash page {page} returned {len(local_scenes_batch)} scene(s) "
+                f"({len(local_scene_stash_ids)} stash IDs collected)."
+            )
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Cleanup: scanning local Stash scenes — page {page} "
+                f"({len(local_scene_stash_ids)} stash IDs collected)...",
+            )
             if len(local_scenes_batch) < LOCAL_SCENES_PER_PAGE:
                 break
             page += 1
@@ -457,38 +526,74 @@ class StashCompleter:
 
         # Process missing scenes in batches and destroy duplicates
         destroyed_count = 0
+        missing_scanned = 0
         page = 1
+        last_log = self._clock()
         while True:
             missing_scenes_batch = self.missing_stash_client.find_scenes_paginated(page, LOCAL_SCENES_PER_PAGE)
             if not missing_scenes_batch:
                 break
+            missing_scanned += len(missing_scenes_batch)
             for missing_scene in missing_scenes_batch:
                 missing_scene_stash_id = self._get_stash_id(missing_scene)
                 if missing_scene_stash_id and missing_scene_stash_id in local_scene_stash_ids:
                     self.missing_stash_client.destroy_scene(missing_scene["id"])
                     self.logger.info(f"Destroyed missing scene: {missing_scene['title']} (ID: {missing_scene['id']})")
                     destroyed_count += 1
+            self.logger.debug(
+                f"Cleanup: missing Stash page {page} returned {len(missing_scenes_batch)} scene(s) "
+                f"({missing_scanned} checked, {destroyed_count} destroyed)."
+            )
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Cleanup: checking missing Stash scenes — page {page} "
+                f"({missing_scanned} checked, {destroyed_count} destroyed)...",
+            )
             if len(missing_scenes_batch) < LOCAL_SCENES_PER_PAGE:
                 break
             page += 1
 
-        if destroyed_count > 0:
-            self.logger.info(f"Destroyed {destroyed_count} scenes from missing stash that exist in local stash.")
+        self.logger.info(
+            f"Duplicate cleanup complete: checked {missing_scanned} missing scene(s) "
+            f"against {len(local_scene_stash_ids)} local stash ID(s) ({destroyed_count} destroyed)."
+        )
 
     def _ensure_performers_for_scenes(self, scenes: list) -> dict[str, int]:
         """Create/find all performers referenced in scenes, returns {stash_id: missing_id} map."""
-        missing_performers_by_stash_id: dict[str, int] = {}
+        unique_performers: list[tuple[str, dict]] = []
+        seen_ids: set[str] = set()
         for scene in scenes:
             for scene_performer in scene.get("performers", []):
                 performer = scene_performer["performer"]
                 performer_stash_id = performer["id"]
-                if performer_stash_id in missing_performers_by_stash_id:
-                    continue
-                missing_id = self._get_or_create_missing_performer_from_stashbox(
-                    performer, performer_stash_id
-                )
-                if missing_id is not None:
-                    missing_performers_by_stash_id[performer_stash_id] = missing_id
+                if performer_stash_id not in seen_ids:
+                    seen_ids.add(performer_stash_id)
+                    unique_performers.append((performer_stash_id, performer))
+
+        total = len(unique_performers)
+        if total == 0:
+            return {}
+
+        self.logger.info(f"Ensuring {total} unique performer(s) exist in missing Stash...")
+        missing_performers_by_stash_id: dict[str, int] = {}
+        last_log = self._clock()
+        for idx, (performer_stash_id, performer) in enumerate(unique_performers, start=1):
+            self.logger.debug(
+                f"Checking performer {idx}/{total}: {performer.get('name', 'Unknown')} ({performer_stash_id})"
+            )
+            missing_id = self._get_or_create_missing_performer_from_stashbox(
+                performer, performer_stash_id
+            )
+            if missing_id is not None:
+                missing_performers_by_stash_id[performer_stash_id] = missing_id
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Ensuring performers in missing Stash: {idx}/{total} checked...",
+            )
+
+        self.logger.info(
+            f"Ensured {len(missing_performers_by_stash_id)}/{total} performer(s) in missing Stash."
+        )
         return missing_performers_by_stash_id
 
     def _get_or_create_missing_performer_from_stashbox(
@@ -591,8 +696,15 @@ class StashCompleter:
 
         filtered_scenes = self._filter_scenes_by_tags(stashbox_scenes)
 
+        self.logger.info(
+            f"Comparing {len(filtered_scenes)} scene(s) against local and missing Stash..."
+        )
         local_scenes = self.local_stash_client.find_all_scenes()
         existing_missing_scenes = self.missing_stash_client.find_all_scenes()
+        self.logger.debug(
+            f"Loaded {len(local_scenes)} local scene(s) and "
+            f"{len(existing_missing_scenes)} existing missing scene(s)."
+        )
         missing_scenes = self.compare_scenes(local_scenes, existing_missing_scenes, filtered_scenes)
         self.logger.info(f"Found {len(missing_scenes)} new missing scenes to create.")
 
@@ -644,8 +756,15 @@ class StashCompleter:
 
         filtered_scenes = self._filter_scenes_by_tags(all_stashbox_scenes)
 
+        self.logger.info(
+            f"Comparing {len(filtered_scenes)} scene(s) against local and missing Stash..."
+        )
         local_scenes = self.local_stash_client.find_all_scenes()
         existing_missing_scenes = self.missing_stash_client.find_all_scenes()
+        self.logger.debug(
+            f"Loaded {len(local_scenes)} local scene(s) and "
+            f"{len(existing_missing_scenes)} existing missing scene(s)."
+        )
         missing_scenes = self.compare_scenes(local_scenes, existing_missing_scenes, filtered_scenes)
         self.logger.info(f"Found {len(missing_scenes)} new missing scenes to create.")
 

@@ -201,6 +201,25 @@ class TestRateLimiter(unittest.TestCase):
             limiter.acquire()
         self.assertEqual(clock.sleeps, [])
 
+    def test_on_wait_callback_invoked_only_when_throttled(self) -> None:
+        clock = FakeClock(initial=50.0)
+        waits: list[float] = []
+        limiter = SlidingWindowRateLimiter(
+            max_requests=2,
+            window_seconds=10.0,
+            clock=clock.monotonic,
+            sleeper=clock.sleep,
+            on_wait=waits.append,
+        )
+
+        limiter.acquire()
+        limiter.acquire()
+        self.assertEqual(waits, [])
+
+        clock.now = 53.0
+        limiter.acquire()
+        self.assertEqual(waits, [7.0])
+
 
 class TestStashDbClientHttpAndPagination(unittest.TestCase):
     def test_headers_timeout_and_retry_on_429_and_503(self) -> None:
@@ -904,6 +923,118 @@ class TestCompleterAndLocalStashIntegration(unittest.TestCase):
             with StashboxCache(cache_path) as cache:
                 hit, _ = cache.get_metadata("https://stashdb.org/graphql", "tag_id", "k", 999999.0, 100.0)
                 self.assertFalse(hit)
+
+
+class TestProgressAndDebugLogging(unittest.TestCase):
+    def test_stashdb_client_logs_debug_pages_periodic_info_and_rate_limit_wait(self) -> None:
+        import StashDbClient as stashdb_mod
+
+        clock = FakeClock(initial=1_700_000_000.0)
+
+        def handler(call: dict) -> FakeResponse:
+            page = call["variables"]["input"]["page"]
+            if page > 1:
+                clock.now += constants.PROGRESS_LOG_INTERVAL_SECONDS + 1.0
+            return FakeResponse(
+                json_data={
+                    "data": {
+                        "queryScenes": {
+                            "count": 3,
+                            "scenes": [make_scene(f"s{page}", "2026-12-13T10:00:00Z", studio_id="st1")],
+                        }
+                    }
+                }
+            )
+
+        session = FakeSession(handler)
+        with tempfile.TemporaryDirectory() as tmpdir, StashboxCache(Path(tmpdir) / "c.sqlite") as cache:
+            fake_logger = MagicMock()
+            with patch.object(stashdb_mod, "logger", fake_logger):
+                client = StashDbClient(
+                    "https://stashdb.org/graphql",
+                    "key",
+                    cache=cache,
+                    session=session,
+                    wall_clock=clock.time,
+                    sleeper=clock.sleep,
+                )
+                # Replace default limiter's clock/sleeper while keeping its on_wait logger callback
+                client._rate_limiter.max_requests = 2
+                client._rate_limiter._clock = clock.monotonic
+                client._rate_limiter._sleeper = clock.sleep
+
+                client.query_scenes_by_studio(["st1"])
+
+            info_msgs = [call.args[0] for call in fake_logger.info.call_args_list]
+            debug_msgs = [call.args[0] for call in fake_logger.debug.call_args_list]
+
+            self.assertTrue(any("StashDB studio sync:" in m for m in info_msgs))
+            self.assertTrue(any("fetched so far..." in m for m in info_msgs))
+            self.assertTrue(any("StashDB rate limit reached" in m for m in info_msgs))
+            self.assertTrue(any("page 1 returned 1 scene(s)" in m for m in debug_msgs))
+            self.assertTrue(any("page 2 returned 1 scene(s)" in m for m in debug_msgs))
+
+    def test_completer_logs_periodic_info_during_long_loops(self) -> None:
+        clock = FakeClock(initial=100.0)
+        fake_logger = MagicMock()
+        stashbox = MagicMock(spec=StashboxClient)
+        local_stash = MagicMock()
+        missing_stash = MagicMock()
+
+        def slow_find_performers(_sid):
+            clock.now += constants.PROGRESS_LOG_INTERVAL_SECONDS + 1.0
+            return [{"id": 10}]
+
+        def slow_find_scenes(_sid):
+            clock.now += constants.PROGRESS_LOG_INTERVAL_SECONDS + 1.0
+            return [{"id": 99}]
+
+        def slow_local_pages(page, per_page):
+            clock.now += constants.PROGRESS_LOG_INTERVAL_SECONDS + 1.0
+            if page == 1:
+                return [{"id": 1, "stash_ids": [{"endpoint": "ep", "stash_id": "sc1"}]}] * per_page
+            return []
+
+        def slow_missing_pages(page, per_page):
+            clock.now += constants.PROGRESS_LOG_INTERVAL_SECONDS + 1.0
+            if page == 1:
+                return [{"id": 2, "title": "Dup", "stash_ids": [{"endpoint": "ep", "stash_id": "sc1"}]}] * per_page
+            return []
+
+        missing_stash.find_performers_by_stash_id.side_effect = slow_find_performers
+        missing_stash.find_scenes_by_stash_id.side_effect = slow_find_scenes
+        local_stash.find_scenes_paginated.side_effect = slow_local_pages
+        missing_stash.find_scenes_paginated.side_effect = slow_missing_pages
+
+        completer = StashCompleter(
+            {"performerTags": ["Completionist"], "stashboxEndpoint": "ep", "sceneExcludeTags": []},
+            fake_logger,
+            stashbox,
+            local_stash,
+            missing_stash,
+            clock=clock.monotonic,
+        )
+
+        scenes = [
+            make_scene("sc1", "2026-12-13T10:00:00Z", performer_ids=["p1"]),
+            make_scene("sc2", "2026-12-13T10:00:00Z", performer_ids=["p2"]),
+        ]
+        completer._ensure_performers_for_scenes(scenes)
+        completer._create_missing_scenes(scenes, {"p1": 10, "p2": 10})
+        completer._cleanup_duplicate_missing_scenes()
+
+        info_msgs = [call.args[0] for call in fake_logger.info.call_args_list]
+        debug_msgs = [call.args[0] for call in fake_logger.debug.call_args_list]
+
+        self.assertTrue(any("Ensuring 2 unique performer(s) exist" in m for m in info_msgs))
+        self.assertTrue(any("Ensuring performers in missing Stash: 1/2 checked..." in m for m in info_msgs))
+        self.assertTrue(any("Creating up to 2 missing scene(s)..." in m for m in info_msgs))
+        self.assertTrue(any("Creating missing scenes: 1/2 processed" in m for m in info_msgs))
+        self.assertTrue(any("Cleanup: scanning local Stash scenes" in m for m in info_msgs))
+        self.assertTrue(any("Cleanup: checking missing Stash scenes" in m for m in info_msgs))
+        self.assertTrue(any("Duplicate cleanup complete:" in m for m in info_msgs))
+        self.assertTrue(any("Checking performer 1/2:" in m for m in debug_msgs))
+        self.assertTrue(any("Processing missing scene 1/2:" in m for m in debug_msgs))
 
 
 if __name__ == "__main__":
