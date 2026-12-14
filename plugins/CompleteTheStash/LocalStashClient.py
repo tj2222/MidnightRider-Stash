@@ -7,7 +7,7 @@ from stashapi.stashapp import StashInterface
 
 from constants import DEFAULT_IMAGE_FORMAT, LOCAL_STUDIOS_PER_PAGE, REQUEST_TIMEOUT_SECONDS
 from graphql_queries import PERFORMER_FRAGMENT, SCENE_FRAGMENT, SCENE_UPDATED_FRAGMENT
-from stash_types import Performer, Scene, ServerConnection, Tag
+from stash_types import Performer, Scene, ServerConnection, Studio, Tag
 
 
 class LocalStashClient:
@@ -35,8 +35,7 @@ class LocalStashClient:
             self._image_session = session
         return self._image_session
 
-    def download_performer_image(self, performer: Performer) -> str | None:
-        image_url = performer.get("image_path")
+    def download_image(self, image_url: str | None, label: str = "image") -> str | None:
         if not image_url:
             return None
         try:
@@ -49,11 +48,23 @@ class LocalStashClient:
 
             image_data = base64.b64encode(response.content).decode("utf-8")
             data_url = f"data:image/{image_type};base64,{image_data}"
-            self.logger.debug(f"Downloaded image for performer {performer.get('name', 'Unknown')}")
+            self.logger.debug(f"Downloaded image for {label}")
             return data_url
         except requests.RequestException as e:
-            self.logger.error(f"Failed to download image for performer {performer.get('name', 'Unknown')}: {e!s}")
+            self.logger.error(f"Failed to download image for {label}: {e!s}")
             return None
+
+    def download_performer_image(self, performer: Performer) -> str | None:
+        return self.download_image(
+            performer.get("image_path"),
+            f"performer {performer.get('name', 'Unknown')}",
+        )
+
+    def download_studio_image(self, studio: Studio) -> str | None:
+        return self.download_image(
+            studio.get("image_path"),
+            f"studio {studio.get('name', 'Unknown')}",
+        )
 
     @staticmethod
     def create_with_server_connect(server_connection: ServerConnection, logger: Any) -> "LocalStashClient":
@@ -176,6 +187,18 @@ class LocalStashClient:
             },
             fragment=SCENE_FRAGMENT,
         )
+
+    def find_studio_by_stash_id(self, endpoint: str, stash_id: str) -> Studio | None:
+        studios = self.local_stash.find_studios(
+            {
+                "stash_id_endpoint": {
+                    "endpoint": endpoint,
+                    "stash_id": stash_id,
+                    "modifier": "EQUALS",
+                }
+            }
+        )
+        return studios[0] if studios else None
 
     def find_studios_by_tags(self, tag_ids: list[str]):
         studios = []

@@ -1,0 +1,562 @@
+"""Unit tests for behavioral consistency fixes across Performers, Studios, and Tags modes."""
+
+from __future__ import annotations
+
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+PLUGIN_DIR = Path(__file__).resolve().parent
+if str(PLUGIN_DIR) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_DIR))
+
+
+def _ensure_stashapi_stub() -> None:
+    """Provide minimal stashapi stubs when running outside a Stash Python environment."""
+    try:
+        import stashapi.log  # noqa: F401
+        import stashapi.stashapp  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    stashapi_mod = types.ModuleType("stashapi")
+    log_mod = types.ModuleType("stashapi.log")
+    for level in ("trace", "debug", "info", "warning", "error", "progress"):
+        setattr(log_mod, level, MagicMock())
+
+    stashapp_mod = types.ModuleType("stashapi.stashapp")
+
+    class _DummyStashInterface:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    stashapp_mod.StashInterface = _DummyStashInterface
+    stashapi_mod.log = log_mod
+    stashapi_mod.stashapp = stashapp_mod
+
+    sys.modules.setdefault("stashapi", stashapi_mod)
+    sys.modules.setdefault("stashapi.log", log_mod)
+    sys.modules.setdefault("stashapi.stashapp", stashapp_mod)
+
+
+_ensure_stashapi_stub()
+
+import CompleteTheStash  # noqa: E402
+from constants import LOCAL_SCENES_PER_PAGE  # noqa: E402
+from graphql_queries import MISSING_PERFORMER_FRAGMENT  # noqa: E402
+from LocalStashClient import LocalStashClient  # noqa: E402
+from MissingStashClient import MissingStashClient  # noqa: E402
+from SceneProvenance import has_other_source_provenance  # noqa: E402
+from StashboxClient import StashboxClient  # noqa: E402
+from StashCompleter import StashCompleter  # noqa: E402
+
+
+class TestStudioNullGuard(unittest.TestCase):
+    def test_create_missing_scenes_handles_none_studio(self) -> None:
+        stashbox = MagicMock(spec=StashboxClient)
+        local_stash = MagicMock()
+        missing_stash = MagicMock()
+        missing_stash.find_scenes_by_stash_id.return_value = []
+        missing_stash.create_scene.return_value = {"id": 401}
+
+        completer = StashCompleter(
+            {
+                "performerTags": ["Completionist"],
+                "stashboxEndpoint": "ep",
+                "sceneExcludeTags": [],
+                "enableSceneProvenance": False,
+            },
+            MagicMock(),
+            stashbox,
+            local_stash,
+            missing_stash,
+        )
+
+        scene = {
+            "id": "sc-nostudio",
+            "title": "No Studio Scene",
+            "code": "",
+            "details": "Plot",
+            "release_date": "2025-01-01",
+            "urls": [],
+            "studio": None,
+            "images": [],
+            "tags": [],
+            "performers": [],
+        }
+
+        created = completer._create_missing_scenes([scene], {})
+        self.assertEqual(created, ["sc-nostudio"])
+        missing_stash.find_studios.assert_not_called()
+        created_payload = missing_stash.create_scene.call_args.args[0]
+        self.assertIsNone(created_payload["studio_id"])
+
+
+class TestStudioSyncAndLocalCopy(unittest.TestCase):
+    def test_get_or_create_studio_by_stash_id_renamed_cached_and_local_first(self) -> None:
+        logger = MagicMock()
+        stashbox = MagicMock(spec=StashboxClient)
+        stashbox.query_studio_image.return_value = "https://stashdb.org/studio-fallback.jpg"
+        local_stash = MagicMock()
+        local_stash.download_studio_image.return_value = "data:image/png;base64,bG9jYWw="
+        missing_stash = MagicMock()
+        missing_stash.get_or_create_tag.return_value = {"id": 88, "name": "StudioTag"}
+
+        completer = StashCompleter(
+            {"performerTags": ["Completionist"], "stashboxEndpoint": "ep", "sceneExcludeTags": []},
+            logger,
+            stashbox,
+            local_stash,
+            missing_stash,
+        )
+
+        # 1) Lookup in missing Stash queries by stash_id_endpoint only (so renamed studios match) and caches result
+        missing_stash.find_studios.return_value = [{"id": 51}]
+        sid1 = completer.get_or_create_studio_by_stash_id({"id": "st-renamed", "name": "New Name"})
+        sid2 = completer.get_or_create_studio_by_stash_id({"id": "st-renamed", "name": "New Name"})
+        self.assertEqual(sid1, 51)
+        self.assertEqual(sid2, 51)
+        missing_stash.find_studios.assert_called_once_with(
+            {
+                "stash_id_endpoint": {
+                    "stash_id": "st-renamed",
+                    "endpoint": "ep",
+                    "modifier": "EQUALS",
+                }
+            }
+        )
+
+        # 2) Not in missing Stash, present in local Stash with custom portrait -> copies local metadata + image
+        missing_stash.find_studios.return_value = []
+        local_stash.find_studio_by_stash_id.return_value = {
+            "id": 9,
+            "name": "Local Rich Studio",
+            "urls": ["https://studio.example"],
+            "aliases": ["LRS"],
+            "details": "Local studio description",
+            "rating100": 80,
+            "favorite": True,
+            "ignore_auto_tag": False,
+            "organized": True,
+            "custom_fields": {"k": "v"},
+            "image_path": "http://local:9999/studio/9/image?t=123",
+            "tags": [{"id": "1", "name": "StudioTag"}],
+            "stash_ids": [{"endpoint": "ep", "stash_id": "st-local"}],
+        }
+        missing_stash.create_studio.return_value = {"id": 62}
+
+        sid_local = completer.get_or_create_studio_by_stash_id(
+            {"id": "st-local", "name": "Remote Studio Name"}, parent_studio_id=51
+        )
+        self.assertEqual(sid_local, 62)
+        payload_local = missing_stash.create_studio.call_args.args[0]
+        self.assertEqual(payload_local["name"], "Local Rich Studio")
+        self.assertEqual(payload_local["parent_id"], 51)
+        self.assertEqual(payload_local["tag_ids"], [88])
+        self.assertEqual(payload_local["details"], "Local studio description")
+        self.assertEqual(payload_local["urls"], ["https://studio.example"])
+        self.assertEqual(payload_local["image"], "data:image/png;base64,bG9jYWw=")
+        stashbox.query_studio_image.assert_not_called()
+
+        # 3) Local studio with ?default=true image_path skips download and falls back to StashDB image
+        local_stash.find_studio_by_stash_id.return_value = {
+            "id": 10,
+            "name": "Local Default Img Studio",
+            "details": "Has bio",
+            "image_path": "http://local:9999/studio/10/image?t=1&default=true",
+            "tags": [],
+            "stash_ids": [{"endpoint": "ep", "stash_id": "st-default-img"}],
+        }
+        missing_stash.create_studio.return_value = {"id": 63}
+        sid_default_img = completer.get_or_create_studio_by_stash_id(
+            {"id": "st-default-img", "name": "Remote Name"}
+        )
+        self.assertEqual(sid_default_img, 63)
+        self.assertEqual(local_stash.download_studio_image.call_count, 1)
+        payload_def = missing_stash.create_studio.call_args.args[0]
+        self.assertEqual(payload_def["details"], "Has bio")
+        self.assertEqual(payload_def["image"], "https://stashdb.org/studio-fallback.jpg")
+
+        # 4) Absent in local Stash -> falls back to Stashbox creation
+        local_stash.find_studio_by_stash_id.return_value = None
+        missing_stash.create_studio.return_value = {"id": 64}
+        sid_remote = completer.get_or_create_studio_by_stash_id(
+            {"id": "st-remote", "name": "Remote Only Studio"}
+        )
+        self.assertEqual(sid_remote, 64)
+        payload_remote = missing_stash.create_studio.call_args.args[0]
+        self.assertEqual(payload_remote["name"], "Remote Only Studio")
+        self.assertEqual(payload_remote["image"], "https://stashdb.org/studio-fallback.jpg")
+
+        # 5) Local create returns None -> falls back to Stashbox creation
+        local_stash.find_studio_by_stash_id.return_value = {
+            "id": 11,
+            "name": "Local Create Fail",
+            "image_path": "http://local:9999/studio/11/image?default=true",
+            "stash_ids": [{"endpoint": "ep", "stash_id": "st-fail"}],
+        }
+        missing_stash.create_studio.side_effect = [None, {"id": 65}]
+        sid_fail = completer.get_or_create_studio_by_stash_id(
+            {"id": "st-fail", "name": "Fallback Name"}
+        )
+        self.assertEqual(sid_fail, 65)
+        self.assertEqual(missing_stash.create_studio.call_args.args[0]["name"], "Fallback Name")
+
+    def test_local_stash_client_studio_lookup_and_image_download(self) -> None:
+        logger = MagicMock()
+        client = LocalStashClient({"scheme": "http", "host": "localhost", "port": 9999}, logger)
+        mock_iface = MagicMock()
+        mock_iface.find_studios.return_value = [{"id": "9", "name": "Test Studio"}]
+        client.local_stash = mock_iface
+
+        studio = client.find_studio_by_stash_id("ep", "st-1")
+        self.assertEqual(studio, {"id": "9", "name": "Test Studio"})
+        mock_iface.find_studios.assert_called_once_with(
+            {
+                "stash_id_endpoint": {
+                    "endpoint": "ep",
+                    "stash_id": "st-1",
+                    "modifier": "EQUALS",
+                }
+            }
+        )
+
+        with patch("LocalStashClient.requests.Session") as session_cls:
+            mock_resp = MagicMock()
+            mock_resp.headers = {"Content-Type": "image/png"}
+            mock_resp.content = b"studio-bytes"
+            session_cls.return_value.get.return_value = mock_resp
+            data_url = client.download_studio_image(
+                {"name": "Test Studio", "image_path": "http://localhost:9999/studio/9/image"}
+            )
+            self.assertTrue(data_url.startswith("data:image/png;base64,"))
+
+
+class TestPerformerTagResolutionUnification(unittest.TestCase):
+    def test_find_selected_local_performers_warns_and_exits_early_when_no_tags(self) -> None:
+        logger = MagicMock()
+        stashbox = MagicMock(spec=StashboxClient)
+        local_stash = MagicMock()
+        local_stash.find_tag.return_value = None
+        missing_stash = MagicMock()
+
+        completer = StashCompleter(
+            {"performerTags": ["NonexistentTag"], "stashboxEndpoint": "ep", "sceneExcludeTags": []},
+            logger,
+            stashbox,
+            local_stash,
+            missing_stash,
+        )
+
+        result = completer.find_selected_local_performers()
+        self.assertEqual(result, [])
+        local_stash.find_performers.assert_not_called()
+        self.assertGreaterEqual(logger.warning.call_count, 2)
+
+
+class TestProvenanceSafePruningAndPerformerProtection(unittest.TestCase):
+    def test_missing_stash_client_find_performer_uses_provenance_fragment(self) -> None:
+        client = MissingStashClient("http", "localhost", 9998, "k", "ep", MagicMock())
+        mock_iface = MagicMock()
+        client.missing_stash = mock_iface
+        client.find_performer(42)
+        mock_iface.find_performer.assert_called_once_with(42, False, MISSING_PERFORMER_FRAGMENT)
+
+    def test_has_other_source_provenance(self) -> None:
+        self.assertFalse(
+            has_other_source_provenance(
+                {"custom_fields": {"cts_performer": "Alice"}, "tags": [{"name": "cts_performer"}]},
+                "performer",
+            )
+        )
+        self.assertTrue(
+            has_other_source_provenance(
+                {"custom_fields": {"cts_studio": "NetworkA"}, "tags": []},
+                "performer",
+            )
+        )
+        self.assertTrue(
+            has_other_source_provenance(
+                {"custom_fields": {}, "tags": [{"name": "CTS_Tag"}]},
+                "performer",
+            )
+        )
+
+    def test_destroy_obsolete_scenes_respects_other_provenance_and_protected_ids(self) -> None:
+        stashbox = MagicMock(spec=StashboxClient)
+        local_stash = MagicMock()
+        missing_stash = MagicMock()
+
+        completer = StashCompleter(
+            {"performerTags": ["Completionist"], "stashboxEndpoint": "ep", "sceneExcludeTags": []},
+            MagicMock(),
+            stashbox,
+            local_stash,
+            missing_stash,
+        )
+
+        local_scenes = [
+            {"id": 1, "stash_ids": [{"endpoint": "ep", "stash_id": "owned-even-with-studio"}]}
+        ]
+        existing_missing_scenes = [
+            # 1: Owned locally -> must STILL be destroyed even if it has cts_studio
+            {
+                "id": 10,
+                "title": "Owned Scene",
+                "stash_ids": [{"endpoint": "ep", "stash_id": "owned-even-with-studio"}],
+                "custom_fields": {"cts_studio": "Studio"},
+                "tags": [{"name": "cts_studio"}],
+            },
+            # 2: No longer in this performer's list, but has cts_studio -> keep
+            {
+                "id": 11,
+                "title": "Studio Scene",
+                "stash_ids": [{"endpoint": "ep", "stash_id": "studio-kept"}],
+                "custom_fields": {"cts_studio": "Studio"},
+                "tags": [],
+            },
+            # 3: No longer in this performer's list, has cts_tag tag -> keep
+            {
+                "id": 12,
+                "title": "Tag Scene",
+                "stash_ids": [{"endpoint": "ep", "stash_id": "tag-kept"}],
+                "custom_fields": {},
+                "tags": [{"name": "cts_tag"}],
+            },
+            # 4: In protected_stash_ids (tracked via another performer) -> keep
+            {
+                "id": 13,
+                "title": "Other Performer Scene",
+                "stash_ids": [{"endpoint": "ep", "stash_id": "protected-other-perf"}],
+                "custom_fields": {},
+                "tags": [],
+            },
+            # 5: Manual scene with stash_id=None -> keep
+            {
+                "id": 14,
+                "title": "No Stash ID",
+                "stash_ids": [],
+                "custom_fields": {},
+                "tags": [],
+            },
+            # 6: Performer-only obsolete scene -> destroy
+            {
+                "id": 15,
+                "title": "Truly Obsolete",
+                "stash_ids": [{"endpoint": "ep", "stash_id": "obsolete-perf"}],
+                "custom_fields": {"cts_performer": "Alice"},
+                "tags": [{"name": "cts_performer"}],
+            },
+        ]
+
+        destroyed = completer._destroy_obsolete_scenes(
+            local_scenes,
+            existing_missing_scenes,
+            filtered_stashbox_scenes=[],
+            protected_stash_ids={"protected-other-perf"},
+        )
+        self.assertEqual(destroyed, ["owned-even-with-studio", "obsolete-perf"])
+        self.assertEqual(
+            [c.args[0] for c in missing_stash.destroy_scene.call_args_list],
+            [10, 15],
+        )
+
+
+class TestTargetedSceneComparisonAndLinking(unittest.TestCase):
+    def test_studios_and_tags_use_targeted_local_lookup_and_skip_per_scene_check(self) -> None:
+        stashbox = MagicMock(spec=StashboxClient)
+        stashbox.find_studio_children.return_value = []
+        stashbox.query_scenes_by_studio.return_value = [
+            {
+                "id": "sc-owned",
+                "title": "Owned In Local",
+                "code": "",
+                "details": "",
+                "release_date": "2025-01-01",
+                "urls": [],
+                "studio": {"id": "st-1", "name": "Studio", "parent": None},
+                "images": [],
+                "tags": [],
+                "performers": [],
+            },
+            {
+                "id": "sc-new",
+                "title": "Truly New",
+                "code": "",
+                "details": "",
+                "release_date": "2025-01-02",
+                "urls": [],
+                "studio": {"id": "st-1", "name": "Studio", "parent": None},
+                "images": [],
+                "tags": [],
+                "performers": [],
+            },
+        ]
+
+        local_stash = MagicMock()
+        local_stash.find_tag.return_value = {"id": "tag-1", "name": "Completionist"}
+        local_stash.find_studios_by_tags.return_value = [
+            {"id": "1", "name": "Studio", "tags": [{"name": "Completionist"}], "stash_ids": [{"endpoint": "ep", "stash_id": "st-1"}]}
+        ]
+        local_stash.find_scenes_by_stash_ids.return_value = [
+            {"id": "900", "stash_ids": [{"endpoint": "ep", "stash_id": "sc-owned"}]}
+        ]
+        local_stash.find_studio_by_stash_id.return_value = None
+        local_stash.find_scenes_updated_paginated.return_value = []
+
+        missing_stash = MagicMock()
+        missing_stash.find_all_scenes_with_provenance.return_value = []
+        missing_stash.find_studios.return_value = [{"id": 50}]
+        missing_stash.create_scene.return_value = {"id": 701}
+        missing_stash.find_scenes_paginated.return_value = []
+
+        completer = StashCompleter(
+            {
+                "performerTags": ["Completionist"],
+                "stashboxEndpoint": "ep",
+                "sceneExcludeTags": [],
+                "enableSceneProvenance": False,
+            },
+            MagicMock(),
+            stashbox,
+            local_stash,
+            missing_stash,
+        )
+        completer.process_studios()
+
+        local_stash.find_all_scenes.assert_not_called()
+        local_stash.find_scenes_by_stash_ids.assert_called_once_with("ep", ["sc-owned", "sc-new"])
+        missing_stash.find_scenes_by_stash_id.assert_not_called()
+        missing_stash.create_scene.assert_called_once()
+        self.assertEqual(missing_stash.create_scene.call_args.args[0]["title"], "Truly New")
+
+        # Targeted lookup failure falls back to find_all_scenes across chunked tags
+        local_stash.find_scenes_by_stash_ids.side_effect = Exception("unsupported")
+        local_stash.find_all_scenes.return_value = [
+            {"id": "900", "stash_ids": [{"endpoint": "ep", "stash_id": "sc-owned"}]}
+        ]
+        local_stash.find_child_tags.return_value = [
+            {"id": "2", "name": "T", "stash_ids": [{"endpoint": "ep", "stash_id": "t-1"}]}
+        ]
+        stashbox.query_scenes_by_tags.return_value = stashbox.query_scenes_by_studio.return_value
+        completer.process_tags()
+        local_stash.find_all_scenes.assert_called_once()
+        self.assertEqual(missing_stash.create_scene.call_count, 2)
+
+    def test_targeted_lookup_chunks_and_performer_mode_skips_unlinked_local_scene(self) -> None:
+        stashbox = MagicMock(spec=StashboxClient)
+        local_stash = MagicMock()
+        missing_stash = MagicMock()
+
+        total = LOCAL_SCENES_PER_PAGE + 5
+        ids = [f"sc-{i}" for i in range(total)]
+        local_stash.find_scenes_by_stash_ids.side_effect = [
+            [{"id": 1, "stash_ids": [{"endpoint": "ep", "stash_id": "sc-0"}]}],
+            [],
+        ]
+        completer = StashCompleter(
+            {"performerTags": ["Completionist"], "stashboxEndpoint": "ep", "sceneExcludeTags": []},
+            MagicMock(),
+            stashbox,
+            local_stash,
+            missing_stash,
+        )
+        matched = completer._find_local_scene_stash_ids(ids)
+        self.assertEqual(matched, {"sc-0"})
+        self.assertEqual(
+            [len(c.args[1]) for c in local_stash.find_scenes_by_stash_ids.call_args_list],
+            [LOCAL_SCENES_PER_PAGE, 5],
+        )
+
+        # Performer mode skips scenes already in local Stash even if performer wasn't linked locally
+        local_stash.find_performer.return_value = {
+            "id": 1,
+            "name": "Alice",
+            "scenes": [],
+            "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}],
+        }
+        missing_stash.find_performer.return_value = {"id": 10, "scenes": []}
+        local_stash.find_scenes_by_stash_ids.side_effect = None
+        local_stash.find_scenes_by_stash_ids.return_value = [
+            {"id": 99, "stash_ids": [{"endpoint": "ep", "stash_id": "sc-unlinked-local"}]}
+        ]
+        completer.process_performer(
+            1,
+            {"p1-sid": 10},
+            stashbox_scenes=[
+                {
+                    "id": "sc-unlinked-local",
+                    "title": "Already Owned Locally",
+                    "tags": [],
+                    "performers": [],
+                    "studio": None,
+                }
+            ],
+        )
+        missing_stash.create_scene.assert_not_called()
+
+    def test_create_missing_scenes_links_performers_on_existing_scene(self) -> None:
+        stashbox = MagicMock(spec=StashboxClient)
+        local_stash = MagicMock()
+        missing_stash = MagicMock()
+        missing_stash.find_scenes_by_stash_id.return_value = [
+            {"id": 500, "title": "Orphaned", "performers": [{"id": 10}]}
+        ]
+
+        completer = StashCompleter(
+            {"performerTags": ["Completionist"], "stashboxEndpoint": "ep", "sceneExcludeTags": []},
+            MagicMock(),
+            stashbox,
+            local_stash,
+            missing_stash,
+        )
+
+        scene = {
+            "id": "sc-existing",
+            "title": "Orphaned",
+            "tags": [],
+            "studio": None,
+            "performers": [
+                {"performer": {"id": "p1-sid"}},
+                {"performer": {"id": "p2-sid"}},
+            ],
+        }
+        created = completer._create_missing_scenes([scene], {"p1-sid": 10, "p2-sid": 20})
+        self.assertEqual(created, [])
+        missing_stash.create_scene.assert_not_called()
+        missing_stash.update_scene.assert_called_once_with(
+            {"id": 500, "performer_ids": [10, 20]}
+        )
+
+
+class TestConfigParsing(unittest.TestCase):
+    def test_get_complete_the_stash_config_selection_tags_and_whitespace(self) -> None:
+        base_local = {
+            "plugins": {
+                "CompleteTheStash": {
+                    "missingStashAddress": "http://localhost:9998",
+                    "missingStashApiKey": "key",
+                }
+            }
+        }
+        with self.assertRaisesRegex(ValueError, "Selection tags"):
+            CompleteTheStash.get_complete_the_stash_config(base_local, require_selection_tags=True)
+
+        cfg_optional = CompleteTheStash.get_complete_the_stash_config(
+            base_local, require_selection_tags=False
+        )
+        self.assertEqual(cfg_optional.performer_tags, [])
+        self.assertEqual(cfg_optional.scene_exclude_tags, [])
+
+        base_local["plugins"]["CompleteTheStash"]["performerTags"] = " TagA , , TagB , "
+        base_local["plugins"]["CompleteTheStash"]["sceneExcludeTags"] = " , Compilation , VR "
+        cfg_trimmed = CompleteTheStash.get_complete_the_stash_config(base_local)
+        self.assertEqual(cfg_trimmed.performer_tags, ["TagA", "TagB"])
+        self.assertEqual(cfg_trimmed.scene_exclude_tags, ["Compilation", "VR"])
+
+
+if __name__ == "__main__":
+    unittest.main()

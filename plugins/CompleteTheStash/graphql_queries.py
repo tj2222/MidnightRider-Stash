@@ -18,6 +18,28 @@ scenes {
 }
 """
 
+# Performer fragment for missing Stash (includes scene tags/custom_fields for provenance-safe pruning)
+MISSING_PERFORMER_FRAGMENT = """
+id
+name
+stash_ids {
+    stash_id
+    endpoint
+}
+scenes {
+    id
+    title
+    stash_ids {
+        stash_id
+        endpoint
+    }
+    tags {
+        name
+    }
+    custom_fields
+}
+"""
+
 # Lightweight performer fragment for bulk lookup and sync freshness checks
 PERFORMER_SYNC_FRAGMENT = """
 id

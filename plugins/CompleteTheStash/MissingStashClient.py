@@ -3,6 +3,7 @@ from typing import Any
 from stashapi.stashapp import StashInterface
 
 from graphql_queries import (
+    MISSING_PERFORMER_FRAGMENT,
     PERFORMER_FRAGMENT,
     PERFORMER_SYNC_FRAGMENT,
     SCENE_FRAGMENT,
@@ -12,9 +13,9 @@ from stash_types import Performer, Scene, Studio, Tag
 
 
 class MissingStashClient:
-    def __init__(self, scheme: str, host: str, port: int, api_key: str, stash_db_endpoint: str, logger: Any) -> None:
+    def __init__(self, scheme: str, host: str, port: int, api_key: str, stashbox_endpoint: str, logger: Any) -> None:
         self.address = f"{scheme}://{host}:{port}"
-        self.stash_db_endpoint = stash_db_endpoint
+        self.stashbox_endpoint = stashbox_endpoint
         self.missing_stash = StashInterface(
             {
                 "scheme": scheme,
@@ -58,7 +59,7 @@ class MissingStashClient:
 
     def find_performer(self, performer_id: int) -> Performer | None:
         create = False
-        return self.missing_stash.find_performer(performer_id, create, PERFORMER_FRAGMENT)
+        return self.missing_stash.find_performer(performer_id, create, MISSING_PERFORMER_FRAGMENT)
 
     def find_studios(self, studio_filter: dict[str, Any]) -> list[Studio]:
         return self.missing_stash.find_studios(studio_filter)
@@ -77,7 +78,7 @@ class MissingStashClient:
             {
                 "stash_id_endpoint": {
                     "stash_id": stash_id,
-                    "endpoint": self.stash_db_endpoint,
+                    "endpoint": self.stashbox_endpoint,
                     "modifier": "EQUALS",
                 }
             }
@@ -90,7 +91,7 @@ class MissingStashClient:
             return self.missing_stash.find_scenes(
                 {
                     "stash_ids_endpoint": {
-                        "endpoint": self.stash_db_endpoint,
+                        "endpoint": self.stashbox_endpoint,
                         "stash_ids": stash_ids,
                         "modifier": "EQUALS",
                     }
@@ -116,7 +117,7 @@ class MissingStashClient:
             {
                 "stash_id_endpoint": {
                     "stash_id": stash_id,
-                    "endpoint": self.stash_db_endpoint,
+                    "endpoint": self.stashbox_endpoint,
                     "modifier": "EQUALS",
                 }
             },
@@ -130,7 +131,7 @@ class MissingStashClient:
             return self.missing_stash.find_performers(
                 {
                     "stash_ids_endpoint": {
-                        "endpoint": self.stash_db_endpoint,
+                        "endpoint": self.stashbox_endpoint,
                         "stash_ids": stash_ids,
                         "modifier": "EQUALS",
                     }

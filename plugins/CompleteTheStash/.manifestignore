@@ -8,5 +8,6 @@ test_stashdb_client.py
 test_scene_provenance.py
 test_incremental_cleanup.py
 test_performer_sync.py
+test_behavioral_fixes.py
 .cache
 .cache/*

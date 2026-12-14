@@ -13,6 +13,7 @@ from SceneProvenance import (
     apply_provenance_to_details,
     compute_scene_provenance_update,
     format_provenance_value,
+    has_other_source_provenance,
 )
 from StashboxCache import parse_iso_timestamp
 
@@ -57,6 +58,7 @@ class StashCompleter:
         self._clock = clock
         self._cache = cache
         self._missing_tag_id_cache: dict[str, int] = {}
+        self._missing_studio_id_cache: dict[str, int] = {}
 
     def _is_provenance_enabled(self) -> bool:
         value = self.config.get("enableSceneProvenance")
@@ -230,21 +232,85 @@ class StashCompleter:
         self.logger.error(f"Failed to create scene '{title}'")
         return None
 
+    def _convert_local_studio_to_missing_stash_input(
+        self,
+        local_studio: dict[str, Any],
+        stash_id: str,
+        parent_studio_id: int | None = None,
+    ) -> dict[str, Any]:
+        endpoint = self.config.get("stashboxEndpoint")
+        studio_input: dict[str, Any] = {}
+        allowed_fields = (
+            "name",
+            "urls",
+            "aliases",
+            "details",
+            "rating100",
+            "favorite",
+            "ignore_auto_tag",
+            "organized",
+            "custom_fields",
+        )
+        for field in allowed_fields:
+            if field in local_studio and local_studio[field] is not None:
+                studio_input[field] = copy.deepcopy(local_studio[field])
+
+        copied_stash_ids = [
+            copy.deepcopy(entry)
+            for entry in (local_studio.get("stash_ids") or [])
+            if isinstance(entry, dict)
+        ]
+        if not any(
+            entry.get("stash_id") == stash_id and entry.get("endpoint") == endpoint
+            for entry in copied_stash_ids
+        ):
+            copied_stash_ids.append({"stash_id": stash_id, "endpoint": endpoint})
+        studio_input["stash_ids"] = copied_stash_ids
+
+        if local_studio.get("tags"):
+            studio_input["tag_ids"] = [
+                self._get_missing_tag_id(tag["name"])
+                for tag in local_studio["tags"]
+                if isinstance(tag, dict) and tag.get("name")
+            ]
+
+        if parent_studio_id:
+            studio_input["parent_id"] = parent_studio_id
+
+        if local_studio.get("image"):
+            studio_input["image"] = local_studio["image"]
+        else:
+            image_path = local_studio.get("image_path")
+            if (
+                isinstance(image_path, str)
+                and image_path
+                and not _is_default_stash_image_url(image_path)
+            ):
+                image_data = self.local_stash_client.download_studio_image(local_studio)
+                if isinstance(image_data, str) and image_data:
+                    studio_input["image"] = image_data
+            if not studio_input.get("image"):
+                studio_image = self.stashbox_client.query_studio_image(stash_id)
+                if isinstance(studio_image, str) and studio_image:
+                    studio_input["image"] = studio_image
+
+        return studio_input
+
     def get_or_create_studio_by_stash_id(
         self, studio, parent_studio_id: int | None = None
     ):
         stash_id = studio["id"]
         studio_name = studio["name"]
+        cached_id = self._missing_studio_id_cache.get(stash_id)
+        if cached_id is not None:
+            return cached_id
 
+        endpoint = self.config.get("stashboxEndpoint")
         studios = self.missing_stash_client.find_studios(
             {
-                "name": {
-                    "value": studio_name,
-                    "modifier": "EQUALS",
-                },
                 "stash_id_endpoint": {
                     "stash_id": stash_id,
-                    "endpoint": self.config.get("stashboxEndpoint"),
+                    "endpoint": endpoint,
                     "modifier": "EQUALS",
                 },
             }
@@ -256,15 +322,44 @@ class StashCompleter:
                 )
 
             studio_id = studios[0]["id"]
+            self._missing_studio_id_cache[stash_id] = studio_id
             self.logger.debug(
                 f"Studio found with stash ID {stash_id} with ID: {studio_id}"
             )
             return studio_id
 
+        local_studio = (
+            self.local_stash_client.find_studio_by_stash_id(endpoint, stash_id)
+            if endpoint
+            else None
+        )
+        if isinstance(local_studio, dict):
+            studio_create_input = self._convert_local_studio_to_missing_stash_input(
+                local_studio, stash_id, parent_studio_id=parent_studio_id
+            )
+            studio_create_input.setdefault("name", studio_name)
+            self.logger.debug(
+                f"Creating studio from local Stash: {studio_create_input['name']}"
+            )
+            created_studio = self.missing_stash_client.create_studio(
+                studio_create_input
+            )
+            if created_studio:
+                studio_id = created_studio["id"]
+                self._missing_studio_id_cache[stash_id] = studio_id
+                self.logger.info(
+                    f"Studio created from local Stash: {studio_create_input['name']}"
+                )
+                return studio_id
+            self.logger.warning(
+                f"Failed to create studio '{studio_create_input['name']}' from local Stash; "
+                f"falling back to Stashbox data."
+            )
+
         studio_create_input = {
             "name": studio_name,
             "stash_ids": [
-                {"stash_id": stash_id, "endpoint": self.config.get("stashboxEndpoint")}
+                {"stash_id": stash_id, "endpoint": endpoint}
             ],
         }
 
@@ -272,13 +367,14 @@ class StashCompleter:
             studio_create_input["parent_id"] = parent_studio_id
 
         studio_image = self.stashbox_client.query_studio_image(stash_id)
-        if studio_image:
+        if isinstance(studio_image, str) and studio_image:
             studio_create_input["image"] = studio_image
 
         self.logger.debug(f"Creating studio: {studio_name}")
         created_studio = self.missing_stash_client.create_studio(studio_create_input)
         if created_studio:
             studio_id = created_studio["id"]
+            self._missing_studio_id_cache[stash_id] = studio_id
             self.logger.info(f"Studio created: {studio_name}")
             return studio_id
 
@@ -544,16 +640,14 @@ class StashCompleter:
         return performer_input
 
     def find_selected_local_performers(self):
-        selected_performer_tags = self.config.get("performerTags")
-        selected_performer_tag_ids = []
-        for tag in selected_performer_tags:
-            tag_id = self.local_stash_client.find_tag(tag)
-            if tag_id:
-                selected_performer_tag_ids.append(tag_id["id"])
+        selected_performer_tag_ids = self._resolve_tag_ids()
+        if not selected_performer_tag_ids:
+            self.logger.warning("No valid tags found for performer selection.")
+            return []
 
         performers = []
         page = 1
-        self.logger.debug("Searching for local favorite performers...")
+        self.logger.debug("Searching for local tagged performers...")
         while True:
             performer_filter = {
                 "tags": {"value": selected_performer_tag_ids, "modifier": "INCLUDES"}
@@ -635,23 +729,35 @@ class StashCompleter:
         )
 
         provenance_entries_by_scene: dict[str, list[tuple[str, list[str]]]] = {}
-        if self._is_provenance_enabled():
-            for local_performer in selected_local_performers_with_stash_ids:
-                performer_stash_id = self._get_stash_id(local_performer)
-                if not performer_stash_id:
-                    continue
-                triggers = self._matching_configured_tags(local_performer)
-                filtered_scenes = self._filter_scenes_by_tags(
-                    scenes_by_performer.get(performer_stash_id) or []
-                )
-                for scene in filtered_scenes:
-                    provenance_entries_by_scene.setdefault(scene["id"], []).append(
+        all_tracked_performer_scene_ids: set[str] = set()
+        provenance_enabled = self._is_provenance_enabled()
+        for local_performer in selected_local_performers_with_stash_ids:
+            performer_stash_id = self._get_stash_id(local_performer)
+            if not performer_stash_id:
+                continue
+            triggers = (
+                self._matching_configured_tags(local_performer)
+                if provenance_enabled
+                else []
+            )
+            filtered_scenes = self._filter_scenes_by_tags(
+                scenes_by_performer.get(performer_stash_id) or []
+            )
+            for scene in filtered_scenes:
+                scene_id = scene["id"]
+                all_tracked_performer_scene_ids.add(scene_id)
+                if provenance_enabled:
+                    provenance_entries_by_scene.setdefault(scene_id, []).append(
                         (local_performer["name"], triggers)
                     )
-        provenance_by_scene_id = {
-            sid: format_provenance_value(entries)
-            for sid, entries in provenance_entries_by_scene.items()
-        }
+        provenance_by_scene_id = (
+            {
+                sid: format_provenance_value(entries)
+                for sid, entries in provenance_entries_by_scene.items()
+            }
+            if provenance_enabled
+            else {}
+        )
 
         total_with_id = len(selected_local_performers_with_stash_ids)
         last_log = self._clock()
@@ -667,6 +773,7 @@ class StashCompleter:
                 if performer_stash_id
                 else None,
                 provenance_by_scene_id=provenance_by_scene_id,
+                protected_stash_ids=all_tracked_performer_scene_ids,
             )
             last_log = self._maybe_log_progress(
                 last_log,
@@ -682,6 +789,7 @@ class StashCompleter:
         missing_performers_by_stash_id: dict[str, int],
         stashbox_scenes: list | None = None,
         provenance_by_scene_id: dict[str, str] | None = None,
+        protected_stash_ids: set[str] | None = None,
     ):
         local_performer_details = self.local_stash_client.find_performer(
             local_performer_id
@@ -707,12 +815,26 @@ class StashCompleter:
         filtered_stashbox_scenes = self._filter_scenes_by_tags(stashbox_scenes)
 
         destroyed_scenes_stash_ids = self._destroy_obsolete_scenes(
-            local_scenes, existing_missing_scenes, filtered_stashbox_scenes
+            local_scenes,
+            existing_missing_scenes,
+            filtered_stashbox_scenes,
+            protected_stash_ids=protected_stash_ids,
         )
 
         missing_scenes = self.compare_scenes(
             local_scenes, existing_missing_scenes, filtered_stashbox_scenes
         )
+
+        if missing_scenes:
+            local_matched_ids = self._find_local_scene_stash_ids(
+                [scene["id"] for scene in missing_scenes]
+            )
+            if local_matched_ids:
+                missing_scenes = [
+                    scene
+                    for scene in missing_scenes
+                    if scene["id"] not in local_matched_ids
+                ]
 
         if missing_scenes:
             ensured_performers = self._ensure_performers_for_scenes(
@@ -755,7 +877,11 @@ class StashCompleter:
         return filtered
 
     def _destroy_obsolete_scenes(
-        self, local_scenes, existing_missing_scenes, filtered_stashbox_scenes
+        self,
+        local_scenes,
+        existing_missing_scenes,
+        filtered_stashbox_scenes,
+        protected_stash_ids: set[str] | None = None,
     ) -> list[str]:
         stashbox_scene_ids = {scene["id"] for scene in filtered_stashbox_scenes}
         local_scene_stash_ids = {self._get_stash_id(scene) for scene in local_scenes}
@@ -767,17 +893,79 @@ class StashCompleter:
             title = existing_missing_scene["title"]
             scene_id = existing_missing_scene["id"]
 
-            if stash_id in local_scene_stash_ids:
+            if stash_id and stash_id in local_scene_stash_ids:
                 self.missing_stash_client.destroy_scene(scene_id)
                 destroyed_ids.append(stash_id)
                 self.logger.info(f"Scene {title} (ID: {scene_id}) destroyed.")
-            elif stash_id not in stashbox_scene_ids:
+            elif stash_id and stash_id not in stashbox_scene_ids:
+                if protected_stash_ids and stash_id in protected_stash_ids:
+                    self.logger.debug(
+                        f"Scene {title} (ID: {scene_id}) retained for another tracked performer."
+                    )
+                    continue
+                if has_other_source_provenance(existing_missing_scene, "performer"):
+                    self.logger.debug(
+                        f"Scene {title} (ID: {scene_id}) retained despite performer mismatch "
+                        f"due to other provenance."
+                    )
+                    continue
                 self.missing_stash_client.destroy_scene(scene_id)
                 destroyed_ids.append(stash_id)
                 self.logger.info(
-                    f"Scene {title} (ID: {scene_id}) destroyed as it was no longer found in StashDB scenes."
+                    f"Scene {title} (ID: {scene_id}) destroyed as it was no longer found in stashbox scenes."
                 )
         return destroyed_ids
+
+    def _find_local_scene_stash_ids(self, candidate_stash_ids: list[str]) -> set[str]:
+        """Look up which candidate stash_ids already exist in local primary Stash."""
+        unique_ids = list(dict.fromkeys(sid for sid in candidate_stash_ids if sid))
+        if not unique_ids:
+            return set()
+
+        endpoint = self.config.get("stashboxEndpoint")
+        if not endpoint:
+            return set()
+
+        matched: set[str] = set()
+        try:
+            for idx in range(0, len(unique_ids), LOCAL_SCENES_PER_PAGE):
+                chunk = unique_ids[idx : idx + LOCAL_SCENES_PER_PAGE]
+                for scene in self.local_stash_client.find_scenes_by_stash_ids(
+                    endpoint, chunk
+                ):
+                    if not isinstance(scene, dict):
+                        continue
+                    sid = self._get_stash_id(scene)
+                    if sid:
+                        matched.add(sid)
+            return matched
+        except Exception as exc:
+            self.logger.warning(
+                f"Targeted local scene lookup failed ({exc}); falling back to loading all local scenes."
+            )
+            return {
+                sid
+                for scene in self.local_stash_client.find_all_scenes()
+                if isinstance(scene, dict) and (sid := self._get_stash_id(scene))
+            }
+
+    def _find_missing_scenes(
+        self, filtered_scenes: list, existing_missing_scenes: list
+    ) -> list:
+        existing_missing_ids = {
+            sid for s in existing_missing_scenes if (sid := self._get_stash_id(s))
+        }
+        candidates = [
+            scene
+            for scene in filtered_scenes
+            if scene["id"] not in existing_missing_ids
+        ]
+        local_matched_ids = self._find_local_scene_stash_ids(
+            [scene["id"] for scene in candidates]
+        )
+        return [
+            scene for scene in candidates if scene["id"] not in local_matched_ids
+        ]
 
     def _create_missing_scenes(
         self,
@@ -785,6 +973,7 @@ class StashCompleter:
         missing_performers_by_stash_id: dict[str, int],
         provenance_source: str | None = None,
         provenance_by_scene_id: dict[str, str] | None = None,
+        skip_existence_check: bool = False,
     ) -> list[str]:
         total_scenes = len(missing_scenes)
         if total_scenes == 0:
@@ -800,43 +989,77 @@ class StashCompleter:
                 f"Processing missing scene {idx}/{total_scenes}: '{scene['title']}' ({stash_id})"
             )
 
-            # Check if scene already exists by stash_id (handles orphaned scenes not linked to performer)
-            existing_scenes = self.missing_stash_client.find_scenes_by_stash_id(stash_id)
-            if existing_scenes:
-                self.logger.debug(
-                    f"Scene {scene['title']} already exists with stash_id {stash_id}. Skipping..."
-                )
-                skipped_count += 1
-                self.logger.progress(idx / total_scenes)
-                last_log = self._maybe_log_progress(
-                    last_log,
-                    f"Creating missing scenes: {idx}/{total_scenes} processed "
-                    f"({len(created_ids)} created, {skipped_count} skipped)...",
-                )
-                continue
-            parent_studio_id = None
-            if (
-                "studio" in scene
-                and "parent" in scene["studio"]
-                and scene["studio"]["parent"]
-            ):
-                parent_studio_id = self.get_or_create_studio_by_stash_id(
-                    scene["studio"]["parent"]
-                )
-
-            scene_studio_id = self.get_or_create_studio_by_stash_id(
-                scene["studio"], parent_studio_id
-            )
-
             scene_performer_stash_ids = [
                 scene_performer["performer"]["id"]
-                for scene_performer in scene["performers"]
+                for scene_performer in (scene.get("performers") or [])
             ]
             missing_performer_ids = [
                 missing_performers_by_stash_id.get(sid)
                 for sid in scene_performer_stash_ids
                 if missing_performers_by_stash_id.get(sid) is not None
             ]
+
+            if not skip_existence_check:
+                # Check if scene already exists by stash_id (handles scenes created by another mode or missing performer links)
+                existing_scenes = self.missing_stash_client.find_scenes_by_stash_id(
+                    stash_id
+                )
+                if existing_scenes:
+                    existing_scene = existing_scenes[0]
+                    if (
+                        isinstance(existing_scene, dict)
+                        and isinstance(existing_scene.get("performers"), list)
+                        and missing_performer_ids
+                    ):
+                        existing_performer_ids: list[Any] = []
+                        seen_performer_id_strs: set[str] = set()
+                        for perf in existing_scene["performers"]:
+                            if isinstance(perf, dict) and perf.get("id") is not None:
+                                pid = perf["id"]
+                                pid_str = str(pid)
+                                if pid_str not in seen_performer_id_strs:
+                                    seen_performer_id_strs.add(pid_str)
+                                    existing_performer_ids.append(pid)
+                        added_ids = [
+                            pid
+                            for pid in missing_performer_ids
+                            if str(pid) not in seen_performer_id_strs
+                        ]
+                        if added_ids:
+                            merged_ids = [*existing_performer_ids, *added_ids]
+                            self.missing_stash_client.update_scene(
+                                {"id": existing_scene["id"], "performer_ids": merged_ids}
+                            )
+                            self.logger.debug(
+                                f"Attached {len(added_ids)} performer(s) to existing missing scene "
+                                f"'{scene['title']}' (ID: {existing_scene['id']})."
+                            )
+
+                    self.logger.debug(
+                        f"Scene {scene['title']} already exists with stash_id {stash_id}. Skipping..."
+                    )
+                    skipped_count += 1
+                    self.logger.progress(idx / total_scenes)
+                    last_log = self._maybe_log_progress(
+                        last_log,
+                        f"Creating missing scenes: {idx}/{total_scenes} processed "
+                        f"({len(created_ids)} created, {skipped_count} skipped)...",
+                    )
+                    continue
+
+            studio = scene.get("studio")
+            scene_studio_id = None
+            if studio:
+                parent_studio_id = None
+                parent_studio = studio.get("parent")
+                if parent_studio:
+                    parent_studio_id = self.get_or_create_studio_by_stash_id(
+                        parent_studio
+                    )
+
+                scene_studio_id = self.get_or_create_studio_by_stash_id(
+                    studio, parent_studio_id
+                )
 
             created_scene_id = self.create_scene(
                 scene,
@@ -1408,7 +1631,7 @@ class StashCompleter:
         self.logger.info(f"Querying scenes for {len(all_studio_stash_ids)} studio(s)...")
         stashbox_scenes = self.stashbox_client.query_scenes_by_studio(all_studio_stash_ids)
         stashbox_scenes = self._deduplicate_scenes(stashbox_scenes)
-        self.logger.info(f"Found {len(stashbox_scenes)} unique scenes from StashDB.")
+        self.logger.info(f"Found {len(stashbox_scenes)} unique scenes from stashbox.")
 
         filtered_scenes = self._filter_scenes_by_tags(stashbox_scenes)
 
@@ -1423,17 +1646,14 @@ class StashCompleter:
         self.logger.info(
             f"Comparing {len(filtered_scenes)} scene(s) against local and missing Stash..."
         )
-        local_scenes = self.local_stash_client.find_all_scenes()
         existing_missing_scenes = (
             self.missing_stash_client.find_all_scenes_with_provenance()
             if self._is_provenance_enabled()
             else self.missing_stash_client.find_all_scenes()
         )
-        self.logger.debug(
-            f"Loaded {len(local_scenes)} local scene(s) and "
-            f"{len(existing_missing_scenes)} existing missing scene(s)."
+        missing_scenes = self._find_missing_scenes(
+            filtered_scenes, existing_missing_scenes
         )
-        missing_scenes = self.compare_scenes(local_scenes, existing_missing_scenes, filtered_scenes)
         self.logger.info(f"Found {len(missing_scenes)} new missing scenes to create.")
 
         missing_performers_by_stash_id = self._ensure_performers_for_scenes(missing_scenes)
@@ -1442,6 +1662,7 @@ class StashCompleter:
             missing_performers_by_stash_id,
             provenance_source="studio",
             provenance_by_scene_id=provenance_by_scene_id,
+            skip_existence_check=True,
         )
         self._sync_existing_scene_provenance(
             "studio",
@@ -1475,10 +1696,10 @@ class StashCompleter:
                         f"Tag '{tag_name}': Using local stash_id {stashbox_tag_id}."
                     )
                 else:
-                    self.logger.info(f"Tag '{tag_name}': Looking up on StashDB...")
+                    self.logger.info(f"Tag '{tag_name}': Looking up on stashbox...")
                     stashbox_tag_id = self.stashbox_client.find_tag_id(tag_name)
                     if not stashbox_tag_id:
-                        self.logger.warning(f"Tag '{tag_name}' not found on StashDB. Skipping...")
+                        self.logger.warning(f"Tag '{tag_name}' not found on stashbox. Skipping...")
                         continue
 
                 tag_entries_by_stash_id.setdefault(stashbox_tag_id, []).append(
@@ -1496,7 +1717,7 @@ class StashCompleter:
         self.logger.info(f"Querying scenes for {len(resolved_tags)} tag(s)...")
         all_stashbox_scenes = self.stashbox_client.query_scenes_by_tags(resolved_tags)
         all_stashbox_scenes = self._deduplicate_scenes(all_stashbox_scenes)
-        self.logger.info(f"Found {len(all_stashbox_scenes)} unique scenes from StashDB.")
+        self.logger.info(f"Found {len(all_stashbox_scenes)} unique scenes from stashbox.")
 
         filtered_scenes = self._filter_scenes_by_tags(all_stashbox_scenes)
 
@@ -1514,17 +1735,14 @@ class StashCompleter:
         self.logger.info(
             f"Comparing {len(filtered_scenes)} scene(s) against local and missing Stash..."
         )
-        local_scenes = self.local_stash_client.find_all_scenes()
         existing_missing_scenes = (
             self.missing_stash_client.find_all_scenes_with_provenance()
             if self._is_provenance_enabled()
             else self.missing_stash_client.find_all_scenes()
         )
-        self.logger.debug(
-            f"Loaded {len(local_scenes)} local scene(s) and "
-            f"{len(existing_missing_scenes)} existing missing scene(s)."
+        missing_scenes = self._find_missing_scenes(
+            filtered_scenes, existing_missing_scenes
         )
-        missing_scenes = self.compare_scenes(local_scenes, existing_missing_scenes, filtered_scenes)
         self.logger.info(f"Found {len(missing_scenes)} new missing scenes to create.")
 
         missing_performers_by_stash_id = self._ensure_performers_for_scenes(missing_scenes)
@@ -1533,6 +1751,7 @@ class StashCompleter:
             missing_performers_by_stash_id,
             provenance_source="tag",
             provenance_by_scene_id=provenance_by_scene_id,
+            skip_existence_check=True,
         )
         self._sync_existing_scene_provenance(
             "tag",

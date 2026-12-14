@@ -1,8 +1,8 @@
 # Complete The Stash
 
-This plugin is designed to compare local performer scenes with those available on StashDB. Any missing scenes will be created in a separate, missing Stash instance.
+This plugin compares your primary Stash library against StashDB and/or TPDB and creates any missing scenes in a separate "missing Stash" instance, organized by **performers**, **studios**, or **tags**.
 
-This plugin will not add, modify or delete anything in your main Stash instance. This plugin will read which performers you have tagged to be included in the comparison, get a list of all scenes of those performers from StashDB and create these missing scenes in the separate, missing Stash instance. Now you can easily see from that separate instance which scenes you are missing and you can filter those by site or by tags.
+This plugin does not add, modify, or delete anything in your main Stash instance. It reads your configured selection tags from your main Stash (matching tagged performers, tagged studios + their stashbox sub-studios, and child tags under the configured selection tags), queries StashDB/TPDB for scenes, and creates the missing scenes in your separate missing Stash instance so you can filter and browse what you don't have yet.
 
 Complete The Stash requires `stashapp-tools` to be installed:
 
@@ -18,10 +18,12 @@ You can find the original plugin here: https://github.com/Serechops/Serechops-St
 
 ## Features
 
-- Compare local performer scenes with StashDB.
-- Automatically create missing scenes with studios, tags and descriptions in a separate, missing Stash instance for performers tagged with your configured tag (by default Completionist).
-- Missing scenes can be excluded by tags e.g. for avoiding compilations.
-- Missing scenes are automatically deleted from the missing Stash instance when you add those to your main Stash.
+- **Performers, Studios, and Tags modes**: Complete missing scenes for tagged performers, tagged studios (including sub-studios from StashDB/TPDB), and child tags under configured selection tags.
+- **Primary-first metadata copying**: Copies rich performer and studio metadata/portraits from your primary Stash before falling back to remote stashbox data, and links co-stars on created scenes across all modes.
+- **Scene exclusion filtering**: Exclude scenes matching configured tags (e.g., `Compilation`, `Virtual Reality`).
+- **Scene provenance tracking**: Optionally annotate why each missing scene exists using `cts_performer`, `cts_studio`, and `cts_tag` tags, per-source custom fields, and a prepended description header (`enableSceneProvenance`, enabled by default).
+- **Automatic & incremental cleanup**: Removes missing scenes once you add or match them in your main Stash — incrementally at the end of runs, on-demand via **Remove Newly-Added Scenes**, or immediately via optional scene hooks.
+- **StashDB rate limiting & SQLite caching**: Enforces 60 req/min rate limiting, large pages/batched queries, and an incremental local SQLite cache (clearable via **Clear StashDB Cache**).
 
 ## Setting up a second (or a third) Stash instance
 
@@ -57,27 +59,36 @@ In this case your selected port was already being used. Choose another one such 
 
 All configuration is done in Plugins settings in your primary Stash.
 
-Mandatory configuration values:
+Required configuration values:
 
-- Missing Stash address
-  - URL of the Stash instance where missing scenes are created.
-- Missing Stash API key
-  - API key of the Stash instance where missing scenes are created.
-- Include performers with tags
-  - Tags of the performers selected for processing. Separate multiple tags with commas.
+- At least one missing Stash source:
+  - **StashDB - Missing Stash URL** & **StashDB - Missing Stash API key**
+  - **TPDB - Missing Stash URL** & **TPDB - Missing Stash API key**
+- **Selection tags (performers, studios, and parent tags)** (`performerTags` key)
+  - Comma-separated tag names selecting what to complete: performers and studios tagged with any of these tags, plus child tags under any of these tags. (Required for **Performers**, **Studios**, and **Tags** tasks; optional for **Remove Newly-Added Scenes**.)
 
 Optional configuration values:
 
-- Exclude scenes with tags
-  - Tags of the scenes to exclude from processing, e.g. Compilation. Separate multiple tags with commas.
+- **Exclude scenes with tags**
+  - Comma-separated tags of scenes to exclude from processing (e.g., `Compilation`).
+- **Enable scene hooks**
+  - Automatically remove missing scenes from missing Stash instances when matching scenes are created or updated in your main Stash (requires uncommenting the `hooks` block in `CompleteTheStash.yml`; adds a few seconds per scene update).
+- **Record scene provenance**
+  - Record why each missing scene exists via `cts_performer`/`cts_studio`/`cts_tag` tags, custom fields, and a prepended description header (defaults to enabled when unset).
 
 ## Usage
 
-The script is designed to be executed as a plugin within Stash. The plugin has a task "Complete The Stash!" which reads through your tagged performers and creates scenes in your missing Stash instances. This will create, update and delete scenes in the missing Stash instances.
+Run any of the plugin's tasks from **Settings → Tasks → CompleteTheStash** in your primary Stash:
 
-Optionally, you can enable hooks which will automatically remove missing scenes when they are added to your main Stash. However, due to the current plugin architecture, this will significantly slow down your Stash as each update of any scene will trigger a hook. Every run will take a few seconds. This can be especially problematic when doing batch changes for potentially thousands of scenes.
+- **Performers**: Sync tagged performers and create their missing scenes.
+- **Studios**: Create missing scenes for tagged studios and their stashbox sub-studios.
+- **Tags**: Create missing scenes for child tags under configured selection tags.
+- **Remove Newly-Added Scenes**: Incrementally check scenes added or updated in your main Stash since the last run and remove matching scenes from missing Stash (without hitting StashDB/TPDB).
+- **Clear StashDB Cache**: Clear the local StashDB SQLite cache to force a full resync on the next run.
 
-Hooks can be enabled in CompleteTheStash.yml by uncommenting the related lines.
+Optionally, you can enable hooks so missing scenes are removed immediately when added to your main Stash. However, due to Stash's plugin architecture, each hook starts a separate Python process and takes a few seconds, which can noticeably slow down batch imports/tagging — **Remove Newly-Added Scenes** is recommended instead for bulk workflows.
+
+Hooks can be enabled by uncommenting the `hooks` block in `CompleteTheStash.yml` and toggling **Enable scene hooks**.
 
 ## Requirements for development
 

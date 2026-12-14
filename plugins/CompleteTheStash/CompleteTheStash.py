@@ -15,8 +15,7 @@ from StashDbClient import StashDbClient
 from TpdbClient import TpdbClient
 
 
-STASHDB_ENDPOINT = os.environ.get("STASHDB_ENDPOINT", "https://stashdb.org/graphql")
-TPDB_ENDPOINT = "https://theporndb.net/graphql"
+STASHDB_ENDPOINT = os.environ.get("STASHDB_ENDPOINT", STASHDB_ENDPOINT)
 
 
 @dataclass
@@ -28,10 +27,10 @@ class MissingSceneSource:
 
 @dataclass
 class CompleteTheStashConfiguration:
-    performer_tags: str
-    scene_exclude_tags: str
-    stashdb_scene_source: MissingSceneSource
-    tpdb_scene_source: MissingSceneSource
+    performer_tags: list[str]
+    scene_exclude_tags: list[str]
+    stashdb_scene_source: MissingSceneSource | None
+    tpdb_scene_source: MissingSceneSource | None
     enable_scene_hooks: bool
     enable_scene_provenance: bool = True
 
@@ -139,15 +138,18 @@ def _create_tpdb_source(config: dict) -> MissingSceneSource | None:
     return None
 
 
-def get_complete_the_stash_config(local_configuration) -> CompleteTheStashConfiguration:
+def get_complete_the_stash_config(
+    local_configuration, require_selection_tags: bool = True
+) -> CompleteTheStashConfiguration:
     plugins_configuration = local_configuration.get("plugins", {})
     complete_the_stash_config = plugins_configuration.get("CompleteTheStash")
 
     if not complete_the_stash_config:
         raise ValueError("CompleteTheStash plugin is not configured.")
 
-    if not complete_the_stash_config.get("performerTags"):
-        raise ValueError("Performer tags are not configured.")
+    raw_selection_tags = complete_the_stash_config.get("performerTags") or ""
+    if require_selection_tags and not raw_selection_tags.strip():
+        raise ValueError("Selection tags (performerTags) are not configured.")
 
     _validate_stashdb_config(complete_the_stash_config)
     _validate_tpdb_config(complete_the_stash_config)
@@ -161,8 +163,14 @@ def get_complete_the_stash_config(local_configuration) -> CompleteTheStashConfig
             "Are you missing configuration?"
         )
 
-    performer_tags = [tag.strip() for tag in complete_the_stash_config.get("performerTags").split(",")]
-    scene_exclude_tags = [tag.strip() for tag in complete_the_stash_config.get("sceneExcludeTags", "").split(",")]
+    performer_tags = [
+        tag.strip() for tag in raw_selection_tags.split(",") if tag.strip()
+    ]
+    scene_exclude_tags = [
+        tag.strip()
+        for tag in (complete_the_stash_config.get("sceneExcludeTags") or "").split(",")
+        if tag.strip()
+    ]
 
     enable_scene_provenance = complete_the_stash_config.get("enableSceneProvenance")
     if enable_scene_provenance is None:
@@ -230,7 +238,11 @@ def execute():
     json_input = get_json_input()
     logger.debug(f"Input: {json_input}")
 
-    if json_input.get("args", {}).get("mode") == "clear_cache":
+    args = json_input.get("args", {})
+    mode = args.get("mode")
+    event_type = args.get("hookContext", {}).get("type")
+
+    if mode == "clear_cache":
         with StashboxCache(get_default_cache_path()) as cache:
             cache.clear()
         logger.info("Cleared StashDB cache.")
@@ -240,10 +252,15 @@ def execute():
     local_configuration = local_stash_client.get_configuration()
     logger.debug(f"Local configuration: {local_configuration}")
 
-    complete_the_stash_config = get_complete_the_stash_config(local_configuration)
+    require_selection_tags = (
+        mode != "remove_newly_added_scenes"
+        and event_type not in ["Scene.Create.Post", "Scene.Update.Post"]
+    )
+    complete_the_stash_config = get_complete_the_stash_config(
+        local_configuration, require_selection_tags=require_selection_tags
+    )
 
     # Stop processing as soon as possible to improve performance if scene hooks are disabled.
-    event_type = json_input.get("args", {}).get("hookContext", {}).get("type")
     if event_type in ["Scene.Create.Post", "Scene.Update.Post"] and not complete_the_stash_config.enable_scene_hooks:
         return
 
