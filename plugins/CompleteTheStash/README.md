@@ -1,3 +1,5 @@
+**NOTE** Almost all changes currently in this fork are LLM-written and mostly unreviewed. Use with extra caution.
+
 # Complete The Stash
 
 This plugin compares your primary Stash library against StashDB and/or TPDB and creates any missing scenes in a separate "missing Stash" instance, organized by **performers**, **studios**, or **tags**.
