@@ -3160,13 +3160,13 @@ class StashCompleter:
                 continue
 
             visited_local_ids: set[str] = {str(parent_tag_id)}
-            queue: deque[tuple[dict[str, Any], str | None, bool, bool]] = deque(
-                (child, None, True, False)
+            queue: deque[tuple[dict[str, Any], str | None, bool]] = deque(
+                (child, None, True)
                 for child in direct_children
                 if isinstance(child, dict)
             )
             while queue:
-                tag, via_name, is_direct_child, parent_had_stash_id = queue.popleft()
+                tag, via_name, is_direct_child = queue.popleft()
                 tag_id = tag.get("id")
                 if tag_id is not None:
                     tag_id_str = str(tag_id)
@@ -3184,49 +3184,36 @@ class StashCompleter:
                     self.logger.debug(
                         f"Tag '{tag_name}': Using local stash_id {stashbox_tag_id}."
                     )
+                else:
+                    self.logger.debug(
+                        f"Tag '{tag_name}': Looking up in stashbox tag catalog..."
+                    )
+                    stashbox_tag_id = self.stashbox_client.find_tag_id(tag_name)
+                    if not stashbox_tag_id:
+                        if has_local_children:
+                            self.logger.debug(
+                                f"Tag '{tag_name}' not found on stashbox; descending into child tag(s)..."
+                            )
+                        elif is_direct_child:
+                            self.logger.warning(f"Tag '{tag_name}' not found on stashbox. Skipping...")
+                        else:
+                            self.logger.debug(f"Tag '{tag_name}' not found on stashbox. Skipping...")
+
+                if stashbox_tag_id:
                     tag_entries_by_stash_id.setdefault(stashbox_tag_id, []).append(
                         (entry_name, [parent_tag_name])
                     )
                     if stashbox_tag_id not in seen_tag_ids:
                         seen_tag_ids.add(stashbox_tag_id)
                         resolved_tags.append((stashbox_tag_id, tag_name))
-                    if has_local_children and tag_id is not None:
-                        next_children = self.local_stash_client.find_child_tags(tag_id)
-                        if isinstance(next_children, list):
-                            next_via = via_name or tag_name
-                            for sub in next_children:
-                                if isinstance(sub, dict):
-                                    queue.append((sub, next_via, False, True))
-                elif has_local_children and tag_id is not None:
-                    self.logger.debug(
-                        f"Tag '{tag_name}' has no local stash_id; descending into child tag(s)..."
-                    )
+
+                if has_local_children and tag_id is not None:
                     next_children = self.local_stash_client.find_child_tags(tag_id)
                     if isinstance(next_children, list):
                         next_via = via_name or tag_name
                         for sub in next_children:
                             if isinstance(sub, dict):
-                                queue.append((sub, next_via, False, False))
-                else:
-                    if parent_had_stash_id:
-                        self.logger.debug(
-                            f"Tag '{tag_name}' has no stashbox ID under tracked parent '{via_name}'; skipping StashDB lookup."
-                        )
-                        continue
-                    self.logger.info(f"Tag '{tag_name}': Looking up on stashbox...")
-                    stashbox_tag_id = self.stashbox_client.find_tag_id(tag_name)
-                    if not stashbox_tag_id:
-                        if is_direct_child:
-                            self.logger.warning(f"Tag '{tag_name}' not found on stashbox. Skipping...")
-                        else:
-                            self.logger.debug(f"Tag '{tag_name}' not found on stashbox. Skipping...")
-                        continue
-                    tag_entries_by_stash_id.setdefault(stashbox_tag_id, []).append(
-                        (entry_name, [parent_tag_name])
-                    )
-                    if stashbox_tag_id not in seen_tag_ids:
-                        seen_tag_ids.add(stashbox_tag_id)
-                        resolved_tags.append((stashbox_tag_id, tag_name))
+                                queue.append((sub, next_via, False))
 
         if not resolved_tags:
             self.logger.info("No tags with valid Stashbox IDs found.")

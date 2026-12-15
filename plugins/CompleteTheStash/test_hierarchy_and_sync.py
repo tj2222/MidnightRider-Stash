@@ -301,12 +301,15 @@ class TestStudioHierarchyDescentAndCreation(unittest.TestCase):
 
 
 class TestTagHierarchyDescent(unittest.TestCase):
-    def test_process_tags_descends_unstashid_groups_handles_dag_cycles_and_skips_local_subtags(self) -> None:
+    def test_process_tags_descends_unstashid_groups_handles_dag_cycles_and_resolves_non_leaf_and_leaf_tags(self) -> None:
         logger = MagicMock()
         stashbox = MagicMock(spec=StashboxClient)
-        # Only LeafNamed under un-stash-id'd container needs StashDB lookup -> found
-        # LocalSubtag under already stash-id'd TagBeta should NOT call find_tag_id!
-        stashbox.find_tag_id.return_value = "sb-leaf-named"
+        lookup_map = {
+            "ParentMatchedTag": "sb-parent-matched",
+            "ChildNamedTag": "sb-child-named",
+            "LeafNamed": "sb-leaf-named",
+        }
+        stashbox.find_tag_id.side_effect = lambda name: lookup_map.get(name)
         stashbox.query_scenes_by_tags.return_value = []
 
         local_stash = MagicMock()
@@ -333,6 +336,18 @@ class TestTagHierarchyDescent(unittest.TestCase):
                         "name": "TagBeta",
                         "stash_ids": [{"endpoint": "ep", "stash_id": "sb-tag-beta"}],
                         "children": [{"id": "205"}],
+                    },
+                    {
+                        "id": "210",
+                        "name": "ParentMatchedTag",
+                        "stash_ids": [],
+                        "children": [{"id": "211"}, {"id": "212"}],
+                    },
+                    {
+                        "id": "213",
+                        "name": "MissingDirectLeaf",
+                        "stash_ids": [],
+                        "children": [],
                     },
                 ]
             if pid == "201":  # TagGroupA -> TagSubgroupB + duplicate TagAlpha + LeafNamed
@@ -371,7 +386,7 @@ class TestTagHierarchyDescent(unittest.TestCase):
                         "children": [],
                     },
                 ]
-            if pid == "204":  # TagBeta -> LocalSubtag (local-only leaf under tracked stash-id'd tag)
+            if pid == "204":  # TagBeta -> LocalSubtag (now also checked locally, misses -> debug only)
                 return [
                     {
                         "id": "205",
@@ -379,6 +394,21 @@ class TestTagHierarchyDescent(unittest.TestCase):
                         "stash_ids": [],
                         "children": [],
                     }
+                ]
+            if pid == "210":  # ParentMatchedTag (matched by name) -> ChildLinkedTag + ChildNamedTag
+                return [
+                    {
+                        "id": "211",
+                        "name": "ChildLinkedTag",
+                        "stash_ids": [{"endpoint": "ep", "stash_id": "sb-child-linked"}],
+                        "children": [],
+                    },
+                    {
+                        "id": "212",
+                        "name": "ChildNamedTag",
+                        "stash_ids": [],
+                        "children": [],
+                    },
                 ]
             return []
 
@@ -400,16 +430,31 @@ class TestTagHierarchyDescent(unittest.TestCase):
         )
         completer.process_tags()
 
-        stashbox.find_tag_id.assert_called_once_with("LeafNamed")
+        self.assertEqual(
+            {c.args[0] for c in stashbox.find_tag_id.call_args_list},
+            {
+                "TagGroupA",
+                "ParentMatchedTag",
+                "MissingDirectLeaf",
+                "TagSubgroupB",
+                "LeafNamed",
+                "LocalSubtag",
+                "ChildNamedTag",
+            },
+        )
         stashbox.query_scenes_by_tags.assert_called_once_with(
             [
                 ("sb-tag-alpha", "TagAlpha"),
                 ("sb-tag-beta", "TagBeta"),
+                ("sb-parent-matched", "ParentMatchedTag"),
                 ("sb-leaf-named", "LeafNamed"),
+                ("sb-child-linked", "ChildLinkedTag"),
+                ("sb-child-named", "ChildNamedTag"),
                 ("sb-tag-gamma", "TagGamma"),
             ]
         )
         warnings = [c.args[0] for c in logger.warning.call_args_list]
+        self.assertTrue(any("MissingDirectLeaf" in w for w in warnings))
         self.assertFalse(any("LocalSubtag" in w or "TagGroupA" in w or "TagSubgroupB" in w for w in warnings))
 
 

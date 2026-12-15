@@ -57,6 +57,7 @@ from StashboxCache import StashboxCache, parse_iso_timestamp  # noqa: E402
 from StashboxClient import StashboxClient  # noqa: E402
 from StashCompleter import StashCompleter  # noqa: E402
 from StashDbClient import StashDbClient  # noqa: E402
+from TpdbClient import TpdbClient  # noqa: E402
 
 
 class FakeClock:
@@ -708,9 +709,26 @@ class TestStashboxCacheAndIncrementalSync(unittest.TestCase):
                 )
             if "QueryTags" in query:
                 tag_calls += 1
-                self.assertEqual(call["variables"]["per_page"], 100)
+                qinput = call["variables"]["input"]
+                self.assertEqual(qinput["per_page"], 100)
+                for forbidden in ("name", "names", "text"):
+                    self.assertNotIn(forbidden, qinput)
                 return FakeResponse(
-                    json_data={"data": {"queryTags": {"tags": [{"id": "tag-1", "name": "POV"}]}}}
+                    json_data={
+                        "data": {
+                            "queryTags": {
+                                "count": 1,
+                                "tags": [
+                                    {
+                                        "id": "tag-1",
+                                        "name": "POV",
+                                        "aliases": [],
+                                        "updated": "2026-12-13T10:00:00Z",
+                                    }
+                                ],
+                            }
+                        }
+                    }
                 )
             qinput = call["variables"]["input"]
             if "studios" in qinput:
@@ -773,11 +791,21 @@ class TestStashboxCacheAndIncrementalSync(unittest.TestCase):
         self.assertIsNone(err_client.query_studio_image("st-err"))
         self.assertEqual(err_client.find_studio_children("st-err-parent"), [])
 
-        # Invalidate cached tag metadata on scene query GraphQL error
-        self.cache.set_metadata(self.endpoint, "tag_id", "stale-tag", "stale-id", self.clock.now)
-        err_client.query_scenes_by_tags([("stale-id", "stale-tag")])
+        # Invalidate cached studio_children metadata on scene query GraphQL error
+        self.cache.set_metadata(
+            self.endpoint,
+            "studio_children",
+            "st-parent",
+            [{"id": "st-child", "name": "Child"}],
+            self.clock.now,
+        )
+        err_client.query_scenes_by_studio(["st-child"])
         hit, _ = self.cache.get_metadata(
-            self.endpoint, "tag_id", "stale-tag", constants.CACHE_METADATA_TTL_SECONDS, self.clock.now
+            self.endpoint,
+            "studio_children",
+            "st-parent",
+            constants.CACHE_METADATA_TTL_SECONDS,
+            self.clock.now,
         )
         self.assertFalse(hit)
 
@@ -1276,6 +1304,327 @@ class TestProgressAndDebugLogging(unittest.TestCase):
                     [s["id"] for s in cache.get_scenes_for_entities(ep, "studio", ["st1"])["st1"]],
                     ["s-v2"],
                 )
+
+
+class TestTagCatalogPrivacyAndSync(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cache_path = Path(self.tmpdir.name) / "tag_cache.sqlite"
+        self.cache = StashboxCache(self.cache_path)
+        self.clock = FakeClock(initial=1_765_000_000.0)  # ~2025-12-06 UTC
+        self.endpoint = "https://stashdb.org/graphql"
+
+    def tearDown(self) -> None:
+        self.cache.close()
+        self.tmpdir.cleanup()
+
+    def _make_client(
+        self, handler, use_cache: bool = True
+    ) -> tuple[StashDbClient, FakeSession]:
+        session = FakeSession(handler)
+        limiter = SlidingWindowRateLimiter(
+            max_requests=60, window_seconds=60.0, clock=self.clock.monotonic, sleeper=self.clock.sleep
+        )
+        client = StashDbClient(
+            self.endpoint,
+            "api-key",
+            cache=self.cache if use_cache else None,
+            rate_limiter=limiter,
+            session=session,
+            wall_clock=self.clock.time,
+            sleeper=self.clock.sleep,
+        )
+        return client, session
+
+    def test_full_catalog_pagination_precedence_and_24h_cooldown(self) -> None:
+        def handler(call: dict) -> FakeResponse:
+            qinput = call["variables"]["input"]
+            for forbidden in ("name", "names", "text"):
+                self.assertNotIn(forbidden, qinput)
+            self.assertEqual(qinput["sort"], "NAME")
+            self.assertEqual(qinput["direction"], "ASC")
+            self.assertEqual(qinput["per_page"], constants.STASHDB_TAGS_PER_PAGE)
+            page = qinput["page"]
+            if page == 1:
+                return FakeResponse(
+                    json_data={
+                        "data": {
+                            "queryTags": {
+                                "count": 3,
+                                "tags": [
+                                    {
+                                        "id": "t-alias-first",
+                                        "name": "AliasHolder",
+                                        "aliases": ["SharedTerm", "OnlyAlias"],
+                                        "updated": "2025-12-01T10:00:00Z",
+                                    },
+                                    {
+                                        "id": "t-alpha",
+                                        "name": "TagAlpha",
+                                        "aliases": ["AlphaAlias"],
+                                        "updated": "2025-12-02T10:00:00Z",
+                                    },
+                                ],
+                            }
+                        }
+                    }
+                )
+            return FakeResponse(
+                json_data={
+                    "data": {
+                        "queryTags": {
+                            "count": 3,
+                            "tags": [
+                                {
+                                    "id": "t-canonical",
+                                    "name": "SharedTerm",
+                                    "aliases": [],
+                                    "updated": "2025-12-03T10:00:00Z",
+                                }
+                            ],
+                        }
+                    }
+                }
+            )
+
+        client, session = self._make_client(handler)
+        # Canonical name on page 2 must win over alias on page 1
+        self.assertEqual(client.find_tag_id("sharedterm"), "t-canonical")
+        self.assertEqual(len(session.calls), 2)
+
+        # Subsequent lookups hit memory/cache within 24h cooldown (0 calls)
+        self.assertEqual(client.find_tag_id("ONLYALIAS"), "t-alias-first")
+        self.assertEqual(client.find_tag_id("tagalpha"), "t-alpha")
+        self.assertIsNone(client.find_tag_id("NoSuchTag"))
+        self.assertEqual(len(session.calls), 2)
+
+        # Fresh StashDbClient instance backed by the same SQLite cache also uses 24h cooldown
+        self.clock.now += 100.0
+        fresh_client, fresh_session = self._make_client(
+            lambda _c: self.fail("Should not query StashDB within 24h cooldown")
+        )
+        self.assertEqual(fresh_client.find_tag_id("AlphaAlias"), "t-alpha")
+        self.assertEqual(fresh_client.find_tag_id("SharedTerm"), "t-canonical")
+        self.assertEqual(len(fresh_session.calls), 0)
+
+    def test_delta_sync_watermark_floor_merge_eviction_and_14d_resync(self) -> None:
+        from datetime import UTC, datetime, timedelta
+
+        phase = "initial"
+        query_inputs: list[dict] = []
+
+        def handler(call: dict) -> FakeResponse:
+            qinput = call["variables"]["input"]
+            query_inputs.append(qinput)
+            for forbidden in ("name", "names", "text"):
+                self.assertNotIn(forbidden, qinput)
+            if phase == "initial":
+                return FakeResponse(
+                    json_data={
+                        "data": {
+                            "queryTags": {
+                                "count": 3,
+                                "tags": [
+                                    {
+                                        "id": "t-old",
+                                        "name": "OldTag",
+                                        "aliases": [],
+                                        "updated": "2024-01-01T00:00:00Z",
+                                    },
+                                    {
+                                        "id": "t-holder",
+                                        "name": "HolderTag",
+                                        "aliases": ["StolenAlias", "KeptAlias"],
+                                        "updated": "2024-01-02T00:00:00Z",
+                                    },
+                                    {
+                                        "id": "t-deleted-pure",
+                                        "name": "DeletedPureTag",
+                                        "aliases": [],
+                                        "updated": "2024-01-03T00:00:00Z",
+                                    },
+                                ],
+                            }
+                        }
+                    }
+                )
+            if phase == "delta_merge":
+                # Delta stops at watermark; t-target claims "OldTag" (merge) and "StolenAlias"
+                return FakeResponse(
+                    json_data={
+                        "data": {
+                            "queryTags": {
+                                "count": 2,
+                                "tags": [
+                                    {
+                                        "id": "t-target",
+                                        "name": "TargetTag",
+                                        "aliases": ["OldTag", "StolenAlias"],
+                                        "updated": datetime.fromtimestamp(
+                                            self.clock.now + 60, tz=UTC
+                                        ).isoformat(),
+                                    },
+                                    {
+                                        "id": "t-older-stop",
+                                        "name": "OlderStopTag",
+                                        "aliases": [],
+                                        "updated": "2020-01-01T00:00:00Z",
+                                    },
+                                ],
+                            }
+                        }
+                    }
+                )
+            # phase == "full_14d" -> t-deleted-pure is absent and must be removed
+            return FakeResponse(
+                json_data={
+                    "data": {
+                        "queryTags": {
+                            "count": 1,
+                            "tags": [
+                                {
+                                    "id": "t-target",
+                                    "name": "TargetTag",
+                                    "aliases": ["OldTag", "StolenAlias"],
+                                    "updated": "2025-12-20T00:00:00Z",
+                                }
+                            ],
+                        }
+                    }
+                }
+            )
+
+        client, _ = self._make_client(handler)
+        self.assertEqual(client.find_tag_id("OldTag"), "t-old")
+        self.assertEqual(client.find_tag_id("DeletedPureTag"), "t-deleted-pure")
+
+        # Watermark floor: all initial tags were from 2024, so watermark must be now - 24h
+        _, meta = self.cache.get_metadata(self.endpoint, "tag_catalog", "all", ttl_seconds=None)
+        expected_floor = (
+            datetime.fromtimestamp(self.clock.now, tz=UTC) - timedelta(hours=24)
+        ).isoformat()
+        self.assertEqual(meta["watermark"], expected_floor)
+
+        # Advance > 24h (still < 14d) -> incremental UPDATED_AT DESC sync + merge eviction
+        phase = "delta_merge"
+        query_inputs.clear()
+        self.clock.now += constants.CACHE_TAG_CATALOG_COOLDOWN_SECONDS + 10.0
+        self.assertEqual(client.find_tag_id("OldTag"), "t-target")
+        self.assertEqual(client.find_tag_id("StolenAlias"), "t-target")
+        self.assertEqual(client.find_tag_id("KeptAlias"), "t-holder")
+        self.assertEqual(query_inputs[0]["sort"], "UPDATED_AT")
+        self.assertEqual(query_inputs[0]["direction"], "DESC")
+
+        # t-old must have been evicted and StolenAlias removed from t-holder
+        _, meta_after_delta = self.cache.get_metadata(
+            self.endpoint, "tag_catalog", "all", ttl_seconds=None
+        )
+        self.assertNotIn("t-old", meta_after_delta["tags"])
+        self.assertEqual(meta_after_delta["tags"]["t-holder"]["aliases"], ["KeptAlias"])
+        # DeletedPureTag is still present until full resync (stash-box omits soft-deletes from queryTags)
+        self.assertIn("t-deleted-pure", meta_after_delta["tags"])
+        # Because delta included a newer timestamp (now + 60s), watermark advanced beyond now - 24h
+        self.assertGreater(
+            parse_iso_timestamp(meta_after_delta["watermark"]),
+            datetime.fromtimestamp(self.clock.now, tz=UTC) - timedelta(hours=24),
+        )
+
+        # Advance past 14d full resync -> NAME ASC full rebuild purges DeletedPureTag
+        phase = "full_14d"
+        query_inputs.clear()
+        self.clock.now += constants.CACHE_FULL_RESYNC_SECONDS + 10.0
+        self.assertIsNone(client.find_tag_id("DeletedPureTag"))
+        self.assertEqual(client.find_tag_id("TargetTag"), "t-target")
+        self.assertEqual(query_inputs[0]["sort"], "NAME")
+        self.assertEqual(query_inputs[0]["direction"], "ASC")
+
+    def test_catalog_error_resilience_and_cache_disabled_mode(self) -> None:
+        # 1) Initial full sync error returns None and caches nothing
+        err_client, _ = self._make_client(lambda _c: FakeResponse(status_code=500, text="err"))
+        self.assertIsNone(err_client.find_tag_id("AnyTag"))
+        hit, _ = self.cache.get_metadata(self.endpoint, "tag_catalog", "all", ttl_seconds=None)
+        self.assertFalse(hit)
+
+        # 2) Seed valid catalog, advance past 24h, then fail delta sync -> falls back without bumping checked_at
+        seed_client, _ = self._make_client(
+            lambda _c: FakeResponse(
+                json_data={
+                    "data": {
+                        "queryTags": {
+                            "count": 1,
+                            "tags": [
+                                {
+                                    "id": "t-seeded",
+                                    "name": "SeededTag",
+                                    "aliases": [],
+                                    "updated": "2025-12-01T00:00:00Z",
+                                }
+                            ],
+                        }
+                    }
+                }
+            )
+        )
+        self.assertEqual(seed_client.find_tag_id("SeededTag"), "t-seeded")
+        seed_checked_at = self.clock.now
+
+        self.clock.now += constants.CACHE_TAG_CATALOG_COOLDOWN_SECONDS + 5.0
+        fail_delta_client, _ = self._make_client(
+            lambda _c: FakeResponse(status_code=500, text="delta err")
+        )
+        self.assertEqual(fail_delta_client.find_tag_id("SeededTag"), "t-seeded")
+        _, meta = self.cache.get_metadata(self.endpoint, "tag_catalog", "all", ttl_seconds=None)
+        self.assertEqual(meta["checked_at"], seed_checked_at)
+
+        # 3) Cache-disabled StashDbClient downloads unfiltered catalog once into memory and reuses it
+        no_cache_client, no_cache_session = self._make_client(
+            lambda _c: FakeResponse(
+                json_data={
+                    "data": {
+                        "queryTags": {
+                            "count": 1,
+                            "tags": [
+                                {
+                                    "id": "t-mem",
+                                    "name": "MemTag",
+                                    "aliases": ["MemAlias"],
+                                    "updated": "2025-12-01T00:00:00Z",
+                                }
+                            ],
+                        }
+                    }
+                }
+            ),
+            use_cache=False,
+        )
+        self.assertEqual(no_cache_client.find_tag_id("memtag"), "t-mem")
+        self.assertEqual(no_cache_client.find_tag_id("memalias"), "t-mem")
+        self.assertEqual(len(no_cache_session.calls), 1)
+        for forbidden in ("name", "names", "text"):
+            self.assertNotIn(forbidden, no_cache_session.calls[0]["variables"]["input"])
+
+    def test_tpdb_client_never_sends_local_tag_names(self) -> None:
+        client = TpdbClient("https://theporndb.net/graphql", "tpdb-key")
+        with (
+            patch("TpdbClient.requests.get") as mock_get,
+            patch("TpdbClient.logger") as mock_logger,
+        ):
+            mock_get.return_value = FakeResponse(
+                status_code=200,
+                json_data={"data": [], "meta": {"last_page": 1}},
+            )
+            self.assertIsNone(client.find_tag_id("PrivateTagA"))
+            self.assertIsNone(client.find_tag_id("PrivateTagB"))
+            mock_get.assert_not_called()
+            mock_logger.warning.assert_called_once()
+            mock_logger.debug.assert_called_once()
+
+            scenes = client.query_scenes_by_tag("tpdb-tag-1", "SecretLocalTagName")
+            self.assertEqual(scenes, [])
+            mock_get.assert_called_once()
+            requested_url = mock_get.call_args.args[0]
+            self.assertIn("tags[tpdb-tag-1]=", requested_url)
+            self.assertNotIn("SecretLocalTagName", requested_url)
 
 
 if __name__ == "__main__":

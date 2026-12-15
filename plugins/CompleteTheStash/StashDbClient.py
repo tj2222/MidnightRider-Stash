@@ -15,6 +15,7 @@ from constants import (
     CACHE_FULL_RESYNC_SECONDS,
     CACHE_GLOBAL_OPTIMISTIC_WINDOW_SECONDS,
     CACHE_METADATA_TTL_SECONDS,
+    CACHE_TAG_CATALOG_COOLDOWN_SECONDS,
     MAX_RETRIES,
     PROGRESS_LOG_INTERVAL_SECONDS,
     REQUEST_TIMEOUT_SECONDS,
@@ -102,6 +103,38 @@ def _min_updated_timestamp(scenes: list[dict[str, Any]]) -> str | None:
     return min(timestamps, key=parse_iso_timestamp)
 
 
+def _build_tag_catalog_index(
+    tags_by_id: dict[str, dict[str, Any]],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Build case-insensitive lookup maps (by canonical name, then by alias)."""
+    by_name: dict[str, str] = {}
+    by_alias: dict[str, str] = {}
+    for tid, entry in tags_by_id.items():
+        name = entry.get("name")
+        if isinstance(name, str) and name:
+            by_name[name.casefold()] = tid
+        for alias in entry.get("aliases") or []:
+            if isinstance(alias, str) and alias:
+                by_alias.setdefault(alias.casefold(), tid)
+    return by_name, by_alias
+
+
+def _compute_tag_catalog_watermark(
+    now: float,
+    tags: list[dict[str, Any]],
+    prev_watermark: datetime | None = None,
+) -> str:
+    """Return max(now - 24h, prev_watermark, max(tag.updated)) as an ISO timestamp."""
+    floor_dt = datetime.fromtimestamp(now, tz=UTC) - timedelta(hours=24)
+    candidates = [floor_dt]
+    if prev_watermark is not None:
+        candidates.append(prev_watermark)
+    max_updated = _max_updated_timestamp(tags)
+    if max_updated:
+        candidates.append(parse_iso_timestamp(max_updated))
+    return max(candidates).isoformat()
+
+
 class StashDbClient(StashboxClient):
     _SCENE_FRAGMENT = """
         id
@@ -165,6 +198,20 @@ class StashDbClient(StashboxClient):
         }}
     """
 
+    _QUERY_TAGS = """
+        query QueryTags($input: TagQueryInput!) {
+            queryTags(input: $input) {
+                count
+                tags {
+                    id
+                    name
+                    aliases
+                    updated
+                }
+            }
+        }
+    """
+
     def __init__(
         self,
         endpoint: str,
@@ -191,6 +238,9 @@ class StashDbClient(StashboxClient):
         self._session = session if session is not None else requests.Session()
         self._wall_clock = wall_clock
         self._sleeper = sleeper
+        self._tag_catalog_by_name: dict[str, str] | None = None
+        self._tag_catalog_by_alias: dict[str, str] | None = None
+        self._tag_catalog_loaded_at: float | None = None
         self._headers = {
             "Content-Type": "application/json",
             "User-Agent": USER_AGENT,
@@ -318,55 +368,265 @@ class StashDbClient(StashboxClient):
         logger.error(f"Failed to find studio children for Stash ID {studio_stash_id}.")
         return []
 
-    def find_tag_id(self, tag_name: str) -> str | None:
-        now = self._wall_clock()
-        cache_key = tag_name.lower()
-        if self._cache is not None:
-            hit, cached_tag_id = self._cache.get_metadata(
-                self.endpoint,
-                "tag_id",
-                cache_key,
-                CACHE_METADATA_TTL_SECONDS,
-                now,
-            )
-            if hit:
-                logger.debug(f"StashDB cache hit (tag_id) for '{tag_name}': {cached_tag_id}.")
-                return cached_tag_id
-            logger.debug(f"StashDB cache miss (tag_id) for '{tag_name}'; querying StashDB...")
-
-        query = """
-            query QueryTags($name: String!, $per_page: Int!) {
-                queryTags(input: { name: $name, per_page: $per_page }) {
-                    tags {
-                        id
-                        name
-                    }
-                }
-            }
-        """
-        result = self._gql_query(
-            query, {"name": tag_name, "per_page": STASHDB_TAGS_PER_PAGE}
+    def _apply_tag_catalog(
+        self, tags_by_id: dict[str, dict[str, Any]], loaded_at: float
+    ) -> None:
+        self._tag_catalog_by_name, self._tag_catalog_by_alias = _build_tag_catalog_index(
+            tags_by_id
         )
-        if result:
-            tags = ((result.get("data") or {}).get("queryTags") or {}).get("tags", [])
-            for tag in tags:
-                if tag["name"].lower() == cache_key:
-                    tag_id = tag["id"]
-                    if self._cache is not None:
-                        self._cache.set_metadata(
-                            self.endpoint, "tag_id", cache_key, tag_id, now
-                        )
-                    return tag_id
-        logger.warning(f"Tag '{tag_name}' not found on StashDB.")
+        self._tag_catalog_loaded_at = loaded_at
+
+    def _paginate_tags_input(
+        self,
+        base_input: dict[str, Any],
+        stop_before: datetime | None = None,
+        context: str = "",
+    ) -> list[dict[str, Any]] | None:
+        tags: list[dict[str, Any]] = []
+        page = 1
+        total_tags: int | None = None
+        label = context or "tag query"
+        last_info_log = self._wall_clock()
+        while True:
+            page_input = {
+                **base_input,
+                "per_page": STASHDB_TAGS_PER_PAGE,
+                "page": page,
+            }
+            result = self._gql_query(self._QUERY_TAGS, {"input": page_input})
+            if not result:
+                return None
+            tags_data = (result.get("data") or {}).get("queryTags")
+            if not tags_data:
+                return None
+
+            page_tags = tags_data.get("tags") or []
+            count = tags_data.get("count", 0)
+            if total_tags is None:
+                total_tags = count
+            if not page_tags:
+                logger.debug(
+                    f"StashDB {label}: page {page} returned 0 tags ({len(tags)}/{total_tags} fetched)."
+                )
+                break
+
+            tags.extend(page_tags)
+            logger.debug(
+                f"StashDB {label}: page {page} returned {len(page_tags)} tag(s) "
+                f"({len(tags)}/{total_tags} fetched)."
+            )
+            current_time = self._wall_clock()
+            if current_time - last_info_log >= PROGRESS_LOG_INTERVAL_SECONDS:
+                logger.info(
+                    f"StashDB {label}: page {page} — {len(tags)}/{total_tags} tag(s) fetched so far..."
+                )
+                last_info_log = current_time
+
+            if len(tags) >= total_tags:
+                break
+
+            if stop_before is not None and any(
+                tag.get("updated") and parse_iso_timestamp(tag["updated"]) < stop_before
+                for tag in page_tags
+            ):
+                logger.debug(
+                    f"StashDB {label}: reached watermark {stop_before.isoformat()} on page {page}; "
+                    "stopping pagination."
+                )
+                break
+
+            page += 1
+
+        return tags
+
+    def _ensure_tag_catalog(self) -> bool:
+        now = self._wall_clock()
+        if (
+            self._tag_catalog_by_name is not None
+            and self._tag_catalog_by_alias is not None
+            and self._tag_catalog_loaded_at is not None
+            and (now - self._tag_catalog_loaded_at) < CACHE_TAG_CATALOG_COOLDOWN_SECONDS
+        ):
+            return True
+
+        cached: dict[str, Any] | None = None
+        if self._cache is not None:
+            hit, raw_cached = self._cache.get_metadata(
+                self.endpoint, "tag_catalog", "all", ttl_seconds=None
+            )
+            if (
+                hit
+                and isinstance(raw_cached, dict)
+                and isinstance(raw_cached.get("tags"), dict)
+                and isinstance(raw_cached.get("checked_at"), (int, float))
+                and isinstance(raw_cached.get("full_synced_at"), (int, float))
+            ):
+                cached = raw_cached
+
+        if (
+            cached is not None
+            and (now - cached["full_synced_at"]) < CACHE_FULL_RESYNC_SECONDS
+            and (now - cached["checked_at"]) < CACHE_TAG_CATALOG_COOLDOWN_SECONDS
+        ):
+            self._apply_tag_catalog(cached["tags"], cached["checked_at"])
+            logger.debug(
+                f"StashDB cache hit (tag_catalog): {len(cached['tags'])} tag(s) loaded."
+            )
+            return True
+
+        if (
+            cached is None
+            or (now - cached["full_synced_at"]) >= CACHE_FULL_RESYNC_SECONDS
+            or not cached.get("watermark")
+        ):
+            logger.info("Downloading full StashDB tag catalog for local matching...")
+            fetched = self._paginate_tags_input(
+                {"sort": "NAME", "direction": "ASC"},
+                context="full sync tag catalog",
+            )
+            if fetched is None:
+                if cached is not None:
+                    logger.warning(
+                        "StashDB full tag catalog sync failed; using existing cached catalog."
+                    )
+                    self._apply_tag_catalog(cached["tags"], now)
+                    return True
+                logger.error("Failed to download StashDB tag catalog.")
+                return False
+
+            tags_by_id: dict[str, dict[str, Any]] = {}
+            for tag in fetched:
+                tid = tag.get("id")
+                name = tag.get("name")
+                if tid and name:
+                    tags_by_id[tid] = {
+                        "id": tid,
+                        "name": name,
+                        "aliases": [
+                            a
+                            for a in (tag.get("aliases") or [])
+                            if isinstance(a, str) and a
+                        ],
+                    }
+
+            watermark = _compute_tag_catalog_watermark(now, fetched)
+            if self._cache is not None:
+                payload = {
+                    "tags": tags_by_id,
+                    "watermark": watermark,
+                    "checked_at": now,
+                    "full_synced_at": now,
+                }
+                self._cache.set_metadata(
+                    self.endpoint, "tag_catalog", "all", payload, now
+                )
+            self._apply_tag_catalog(tags_by_id, now)
+            logger.info(
+                f"StashDB tag catalog full sync complete: cached {len(tags_by_id)} tag(s)."
+            )
+            return True
+
+        stop_before = parse_iso_timestamp(cached["watermark"])
+        logger.debug(
+            f"StashDB tag catalog delta sync: querying tags updated since {stop_before.isoformat()}..."
+        )
+        delta_tags = self._paginate_tags_input(
+            {"sort": "UPDATED_AT", "direction": "DESC"},
+            stop_before=stop_before,
+            context="delta sync tag catalog",
+        )
+        if delta_tags is None:
+            logger.warning(
+                "StashDB tag catalog delta sync failed; using existing cached catalog."
+            )
+            self._apply_tag_catalog(cached["tags"], now)
+            return True
+
+        tags_by_id = dict(cached["tags"])
+        delta_ids: set[str] = set()
+        claimed_by: dict[str, str] = {}
+        for tag in delta_tags:
+            tid = tag.get("id")
+            name = tag.get("name")
+            if not tid or not name:
+                continue
+            aliases = [
+                a for a in (tag.get("aliases") or []) if isinstance(a, str) and a
+            ]
+            delta_ids.add(tid)
+            tags_by_id[tid] = {
+                "id": tid,
+                "name": name,
+                "aliases": aliases,
+            }
+            claimed_by[name.casefold()] = tid
+            for alias in aliases:
+                claimed_by[alias.casefold()] = tid
+
+        evicted_count = 0
+        for tid in list(tags_by_id.keys()):
+            if tid in delta_ids:
+                continue
+            entry = tags_by_id[tid]
+            entry_name = entry.get("name")
+            if isinstance(entry_name, str) and entry_name.casefold() in claimed_by:
+                del tags_by_id[tid]
+                evicted_count += 1
+                continue
+            existing_aliases = entry.get("aliases") or []
+            filtered_aliases = [
+                a
+                for a in existing_aliases
+                if isinstance(a, str) and a.casefold() not in claimed_by
+            ]
+            if len(filtered_aliases) != len(existing_aliases):
+                tags_by_id[tid] = {**entry, "aliases": filtered_aliases}
+
+        new_watermark = _compute_tag_catalog_watermark(
+            now, delta_tags, prev_watermark=stop_before
+        )
+        if self._cache is not None:
+            payload = {
+                "tags": tags_by_id,
+                "watermark": new_watermark,
+                "checked_at": now,
+                "full_synced_at": cached["full_synced_at"],
+            }
+            self._cache.set_metadata(
+                self.endpoint, "tag_catalog", "all", payload, now
+            )
+        self._apply_tag_catalog(tags_by_id, now)
+        logger.info(
+            f"StashDB tag catalog delta sync: fetched {len(delta_tags)} tag(s), "
+            f"evicted {evicted_count} superseded tag(s) ({len(tags_by_id)} total cached)."
+        )
+        return True
+
+    def find_tag_id(self, tag_name: str) -> str | None:
+        if not self._ensure_tag_catalog():
+            return None
+        key = tag_name.casefold()
+        if self._tag_catalog_by_name is not None:
+            tag_id = self._tag_catalog_by_name.get(key)
+            if tag_id:
+                logger.debug(
+                    f"Matched tag '{tag_name}' by name in local StashDB tag catalog: {tag_id}."
+                )
+                return tag_id
+        if self._tag_catalog_by_alias is not None:
+            tag_id = self._tag_catalog_by_alias.get(key)
+            if tag_id:
+                logger.debug(
+                    f"Matched tag '{tag_name}' by alias in local StashDB tag catalog: {tag_id}."
+                )
+                return tag_id
+        logger.debug(f"Tag '{tag_name}' not found in local StashDB tag catalog.")
         return None
 
     def _invalidate_entity_metadata(self, entity_type: str, chunk: list[str]) -> None:
         if self._cache is None:
             return
-        if entity_type == "tag":
-            for tid in chunk:
-                self._cache.invalidate_metadata_by_value(self.endpoint, "tag_id", tid)
-        elif entity_type == "studio":
+        if entity_type == "studio":
             for sid in chunk:
                 self._cache.invalidate_metadata_by_value(
                     self.endpoint, "studio_children", sid

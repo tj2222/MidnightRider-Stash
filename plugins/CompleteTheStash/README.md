@@ -23,7 +23,7 @@ You can find the original plugin here: https://github.com/Serechops/Serechops-St
 - **Scene exclusion filtering**: Exclude scenes matching configured tags (e.g., `Compilation`, `Virtual Reality`).
 - **Scene provenance tracking**: Optionally annotate why each missing scene exists using `cts_performer`, `cts_studio`, and `cts_tag` tags, per-source custom fields, and a prepended description header (`enableSceneProvenance`, enabled by default). Scenes whose last remaining `cts_*` provenance is cleared are automatically pruned from missing Stash.
 - **Automatic & incremental cleanup**: Removes missing scenes once you add or match them in your main Stash — incrementally at the end of runs, on-demand via **Remove Newly-Added Scenes**, or immediately via optional scene hooks.
-- **StashDB rate limiting & SQLite caching**: Enforces 60 req/min rate limiting, large pages/batched queries, and an incremental local SQLite cache (clearable via **Clear StashDB Cache**).
+- **StashDB rate limiting & SQLite caching**: Enforces 60 req/min rate limiting, large pages/batched queries, and an incremental local SQLite cache (clearable via **Clear StashDB Cache**). Tag resolution downloads and incrementally caches the full StashDB tag catalog locally (matching by stash-box ID, then canonical name, then alias) so local tag names are never sent to StashDB or TPDB.
 
 ## Setting up a second (or a third) Stash instance
 

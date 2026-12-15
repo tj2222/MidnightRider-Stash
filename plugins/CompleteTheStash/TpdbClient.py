@@ -11,6 +11,7 @@ class TpdbClient(StashboxClient):
     def __init__(self, endpoint: str, api_key: str) -> None:
         self.endpoint = endpoint
         self.api_key = api_key
+        self._warned_tag_lookup_disabled = False
         self.headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.api_key}",
@@ -94,7 +95,7 @@ class TpdbClient(StashboxClient):
 
     def query_scenes_by_tag(self, tag_id: str, tag_name: str | None = None):
         return self._paginate_scenes(
-            f"https://api.theporndb.net/scenes?tags[{tag_id}]={tag_name or ''}"
+            f"https://api.theporndb.net/scenes?tags[{tag_id}]="
         ) or []
 
     def find_studio_children(self, studio_stash_id: str) -> list[dict]:
@@ -102,19 +103,15 @@ class TpdbClient(StashboxClient):
         return []
 
     def find_tag_id(self, tag_name: str) -> str | None:
-        response = requests.get(
-            f"https://api.theporndb.net/tags?q={tag_name}",
-            headers=self.headers,
-        )
-        if response.status_code == 200:
-            tags_data = response.json()
-            for tag in tags_data.get("data", []):
-                if tag.get("name", "").lower() == tag_name.lower():
-                    return tag.get("id")
-            logger.warning(f"Tag '{tag_name}' not found on TPDB.")
+        if not self._warned_tag_lookup_disabled:
+            logger.warning(
+                "TPDB tag lookup by name is disabled to avoid leaking local tag names. "
+                "Assign TPDB stash IDs to tags in your local Stash instead."
+            )
+            self._warned_tag_lookup_disabled = True
         else:
-            logger.error(
-                f"Query failed with status code {response.status_code}: {response.text}"
+            logger.debug(
+                f"Skipping TPDB tag name lookup for '{tag_name}' (disabled to avoid leaking local tag names)."
             )
         return None
 
