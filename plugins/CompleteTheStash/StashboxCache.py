@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -495,33 +496,88 @@ class StashboxCache:
         return covered
 
     def get_scenes_for_entities(
-        self, endpoint: str, entity_type: str, entity_ids: list[str]
+        self,
+        endpoint: str,
+        entity_type: str,
+        entity_ids: list[str],
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         unique_ids = list(dict.fromkeys(entity_ids))
         result: dict[str, list[dict[str, Any]]] = {eid: [] for eid in unique_ids}
         if not unique_ids:
             return result
 
+        entity_to_scene_ids: dict[str, list[str]] = {eid: [] for eid in unique_ids}
+        needed_scene_ids: set[str] = set()
         parsed_scenes: dict[str, dict[str, Any]] = {}
-        for chunk in _chunked(unique_ids):
-            placeholders = ",".join("?" for _ in chunk)
-            rows = self._conn.execute(
-                f"""
-                SELECT se.entity_id, s.scene_id, s.data_json
-                FROM scene_entities se
-                JOIN scenes s
-                  ON s.endpoint = se.endpoint AND s.scene_id = se.scene_id
-                WHERE se.endpoint = ? AND se.entity_type = ? AND se.entity_id IN ({placeholders})
-                """,
-                [endpoint, entity_type, *chunk],
-            ).fetchall()
-            for row in rows:
-                sid = row["scene_id"]
-                scene = parsed_scenes.get(sid)
-                if scene is None:
-                    scene = json.loads(row["data_json"])
-                    parsed_scenes[sid] = scene
-                result[row["entity_id"]].append(scene)
+
+        cur = self._conn.cursor()
+        cur.row_factory = None
+        try:
+            for chunk in _chunked(unique_ids):
+                placeholders = ",".join("?" for _ in chunk)
+                cur.execute(
+                    f"""
+                    SELECT entity_id, scene_id
+                    FROM scene_entities
+                    WHERE endpoint = ? AND entity_type = ? AND entity_id IN ({placeholders})
+                    """,
+                    [endpoint, entity_type, *chunk],
+                )
+                for eid, sid in cur:
+                    entity_to_scene_ids[eid].append(sid)
+                    needed_scene_ids.add(sid)
+
+            if not needed_scene_ids:
+                return result
+
+            target_count = len(needed_scene_ids)
+            total_scenes = cur.execute(
+                "SELECT COUNT(*) FROM scenes WHERE endpoint = ?",
+                (endpoint,),
+            ).fetchone()[0]
+            use_sequential_scan = target_count >= 1000 or (
+                total_scenes > 0 and target_count * 10 >= total_scenes
+            )
+
+            parsed_count = 0
+            if use_sequential_scan:
+                # Unary '+' disables the endpoint/scene_id primary-key index so SQLite
+                # reads scenes sequentially by rowid instead of seeking across pages.
+                cur.execute(
+                    "SELECT scene_id, data_json FROM scenes WHERE +endpoint = ?",
+                    (endpoint,),
+                )
+                for sid, data_json in cur:
+                    if sid not in needed_scene_ids:
+                        continue
+                    parsed_scenes[sid] = json.loads(data_json)
+                    parsed_count += 1
+                    if on_progress is not None and parsed_count % 1000 == 0:
+                        on_progress(parsed_count, target_count)
+                    if parsed_count >= target_count:
+                        break
+            else:
+                for chunk in _chunked(sorted(needed_scene_ids)):
+                    placeholders = ",".join("?" for _ in chunk)
+                    cur.execute(
+                        f"SELECT scene_id, data_json FROM scenes WHERE endpoint = ? AND scene_id IN ({placeholders})",
+                        [endpoint, *chunk],
+                    )
+                    for sid, data_json in cur:
+                        parsed_scenes[sid] = json.loads(data_json)
+                        parsed_count += 1
+                        if on_progress is not None and parsed_count % 1000 == 0:
+                            on_progress(parsed_count, target_count)
+        finally:
+            cur.close()
+
+        for eid in unique_ids:
+            sids = entity_to_scene_ids[eid]
+            if sids:
+                result[eid] = [
+                    parsed_scenes[sid] for sid in sids if sid in parsed_scenes
+                ]
 
         return result
 

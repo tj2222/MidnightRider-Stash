@@ -996,6 +996,7 @@ class TestProgressAndDebugLogging(unittest.TestCase):
             debug_msgs = [call.args[0] for call in fake_logger.debug.call_args_list]
 
             self.assertTrue(any("StashDB studio sync:" in m for m in info_msgs))
+            self.assertTrue(any("Loading cached scenes for 1 studio(s) from local SQLite cache..." in m for m in info_msgs))
             self.assertTrue(any("fetched so far..." in m for m in info_msgs))
             self.assertTrue(any("StashDB rate limit reached" in m for m in info_msgs))
             self.assertTrue(any("page 1 returned 1 scene(s)" in m for m in debug_msgs))
@@ -1304,6 +1305,107 @@ class TestProgressAndDebugLogging(unittest.TestCase):
                     [s["id"] for s in cache.get_scenes_for_entities(ep, "studio", ["st1"])["st1"]],
                     ["s-v2"],
                 )
+
+    def test_get_scenes_for_entities_two_step_indexed_and_sequential_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, StashboxCache(Path(tmpdir) / "c.sqlite") as cache:
+            ep1 = "https://ep1.example/graphql"
+            ep2 = "https://ep2.example/graphql"
+
+            plan_rows = cache._conn.execute(
+                "EXPLAIN QUERY PLAN SELECT scene_id, data_json FROM scenes WHERE +endpoint = ?",
+                (ep1,),
+            ).fetchall()
+            plan_text = " | ".join(row["detail"] for row in plan_rows)
+            self.assertIn("SCAN scenes", plan_text)
+            self.assertNotIn("USING INDEX", plan_text)
+
+            # Seed 25 scenes on ep1: p1 and p2 share s-shared; p3..p26 have 1 scene each
+            ep1_scenes = [make_scene("s-shared", "2026-01-01T00:00:00Z", performer_ids=["p1", "p2"])]
+            for i in range(24):
+                ep1_scenes.append(
+                    make_scene(f"s-{i}", "2026-01-01T00:00:00Z", performer_ids=[f"p-other-{i}"])
+                )
+            cache.replace_entities_scenes(
+                ep1,
+                "performer",
+                ["p1", "p2", *[f"p-other-{i}" for i in range(24)]],
+                ep1_scenes,
+                "2026-01-01T00:00:00Z",
+                100.0,
+            )
+            cache.replace_entities_scenes(
+                ep2,
+                "performer",
+                ["p1"],
+                [make_scene("s-ep2-only", "2026-01-01T00:00:00Z", performer_ids=["p1"])],
+                "2026-01-01T00:00:00Z",
+                100.0,
+            )
+
+            # Small fetch (1/25 < 10%) -> indexed lookup; shared scene dict reused across entities
+            small_res = cache.get_scenes_for_entities(ep1, "performer", ["p1", "p2"])
+            self.assertEqual([s["id"] for s in small_res["p1"]], ["s-shared"])
+            self.assertEqual([s["id"] for s in small_res["p2"]], ["s-shared"])
+            self.assertIs(small_res["p1"][0], small_res["p2"][0])
+
+            # Seed 1,050 scenes on ep1 -> bulk fetch triggers sequential scan & fires on_progress
+            bulk_scenes = [
+                make_scene(f"bulk-{i}", "2026-01-02T00:00:00Z", performer_ids=["p-bulk"])
+                for i in range(1050)
+            ]
+            cache.replace_entities_scenes(
+                ep1, "performer", ["p-bulk"], bulk_scenes, "2026-01-02T00:00:00Z", 200.0
+            )
+            progress_events: list[tuple[int, int]] = []
+            bulk_res = cache.get_scenes_for_entities(
+                ep1,
+                "performer",
+                ["p-bulk", "p1"],
+                on_progress=lambda loaded, total: progress_events.append((loaded, total)),
+            )
+            self.assertEqual(len(bulk_res["p-bulk"]), 1050)
+            self.assertEqual([s["id"] for s in bulk_res["p1"]], ["s-shared"])
+            self.assertNotIn("s-ep2-only", {s["id"] for s in bulk_res["p1"]})
+            self.assertEqual(progress_events, [(1000, 1051)])
+
+    def test_completer_load_missing_and_local_scene_lookup_logging(self) -> None:
+        clock = FakeClock(initial=100.0)
+        fake_logger = MagicMock()
+        stashbox = MagicMock(spec=StashboxClient)
+        local_stash = MagicMock()
+        missing_stash = MagicMock()
+
+        missing_stash.find_all_scenes_with_provenance.return_value = [{"id": 1, "stash_ids": []}]
+
+        def slow_local_lookup(_endpoint, _chunk):
+            clock.now += constants.PROGRESS_LOG_INTERVAL_SECONDS + 1.0
+            return [{"id": 9, "stash_ids": [{"endpoint": "ep", "stash_id": "sc-owned"}]}]
+
+        local_stash.find_scenes_by_stash_ids.side_effect = slow_local_lookup
+
+        completer = StashCompleter(
+            {"performerTags": ["Completionist"], "stashboxEndpoint": "ep", "sceneExcludeTags": []},
+            fake_logger,
+            stashbox,
+            local_stash,
+            missing_stash,
+            clock=clock.monotonic,
+        )
+        loaded = completer._load_existing_missing_scenes()
+        self.assertEqual(len(loaded), 1)
+        owned = completer._find_local_scene_stash_ids(["sc-owned", "sc-missing"])
+        self.assertEqual(owned, {"sc-owned"})
+
+        info_msgs = [call.args[0] for call in fake_logger.info.call_args_list]
+        debug_msgs = [call.args[0] for call in fake_logger.debug.call_args_list]
+        self.assertIn("Loading existing scenes from missing Stash...", info_msgs)
+        self.assertIn("Loaded 1 existing scene(s) from missing Stash.", info_msgs)
+        self.assertTrue(
+            any("Checking local Stash for owned scenes: 2/2 candidate(s) checked (1 owned)..." in m for m in info_msgs)
+        )
+        self.assertTrue(
+            any("Checking local Stash scenes: 2/2 candidate(s) checked (1 already owned)." in m for m in debug_msgs)
+        )
 
 
 class TestTagCatalogPrivacyAndSync(unittest.TestCase):

@@ -314,9 +314,13 @@ class StashCompleter:
             scenes = self.missing_stash_client.find_all_scenes_with_provenance()
             existing_missing_scenes = list(scenes) if scenes is not None else []
         total = len(existing_missing_scenes)
+        self.logger.info(
+            f"Checking {len(cleared_scene_ids)} candidate(s) for orphaned scene pruning across {total} missing scene(s)..."
+        )
         progress_step = max(1, total // 25) if total else 1
         destroyed_count = 0
         destroyed_ids: set[Any] = set()
+        last_log = self._clock()
         for idx, scene in enumerate(existing_missing_scenes, start=1):
             scene_id = scene.get("id")
             destroyed = False
@@ -335,6 +339,10 @@ class StashCompleter:
                 )
             if total and (destroyed or idx % progress_step == 0 or idx == total):
                 self._report_progress(idx / total, progress_range)
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Orphaned scene pruning: {idx}/{total} checked ({destroyed_count} destroyed)...",
+            )
 
         if destroyed_ids:
             existing_missing_scenes[:] = [
@@ -380,12 +388,17 @@ class StashCompleter:
         return (start + span * sub_start, start + span * sub_end)
 
     def _load_existing_missing_scenes(self) -> list[dict[str, Any]]:
+        self.logger.info("Loading existing scenes from missing Stash...")
         scenes = (
             self.missing_stash_client.find_all_scenes_with_provenance()
             if self._is_provenance_enabled()
             else self.missing_stash_client.find_all_scenes()
         )
-        return list(scenes) if scenes is not None else []
+        result = list(scenes) if scenes is not None else []
+        self.logger.info(
+            f"Loaded {len(result)} existing scene(s) from missing Stash."
+        )
+        return result
 
     @staticmethod
     def _apply_provenance_update_in_memory(
@@ -1117,6 +1130,7 @@ class StashCompleter:
 
         performers = []
         page = 1
+        last_log = self._clock()
         self.logger.debug("Searching for local tagged performers...")
         while True:
             performer_filter = {
@@ -1128,6 +1142,10 @@ class StashCompleter:
             self.logger.debug(
                 f"Local Stash find_performers: page {page} returned {len(result)} performer(s) "
                 f"({len(performers)} total)."
+            )
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Loading selected local performers: page {page} ({len(performers)} found)...",
             )
             if len(result) < PERFORMERS_PER_PAGE:
                 break
@@ -1349,8 +1367,10 @@ class StashCompleter:
             return set()
 
         matched: set[str] = set()
+        total_ids = len(unique_ids)
+        last_log = self._clock()
         try:
-            for idx in range(0, len(unique_ids), LOCAL_SCENES_PER_PAGE):
+            for idx in range(0, total_ids, LOCAL_SCENES_PER_PAGE):
                 chunk = unique_ids[idx : idx + LOCAL_SCENES_PER_PAGE]
                 for scene in self.local_stash_client.find_scenes_by_stash_ids(
                     endpoint, chunk
@@ -1360,6 +1380,15 @@ class StashCompleter:
                     sid = self._get_stash_id(scene)
                     if sid:
                         matched.add(sid)
+                checked = min(idx + len(chunk), total_ids)
+                self.logger.debug(
+                    f"Checking local Stash scenes: {checked}/{total_ids} candidate(s) checked "
+                    f"({len(matched)} already owned)."
+                )
+                last_log = self._maybe_log_progress(
+                    last_log,
+                    f"Checking local Stash for owned scenes: {checked}/{total_ids} candidate(s) checked ({len(matched)} owned)...",
+                )
             return matched
         except Exception as exc:
             self.logger.warning(
@@ -2354,6 +2383,7 @@ class StashCompleter:
     def _sync_studios_from_local_backfill(
         self, progress_range: tuple[float, float] | None = None
     ) -> int:
+        self.logger.info("Loading missing Stash studios for backfill sync...")
         raw_missing = self.missing_stash_client.find_all_studios_for_sync()
         missing_studios = (
             [s for s in raw_missing if isinstance(s, dict)]
@@ -2369,6 +2399,7 @@ class StashCompleter:
         )
         local_studios: list[dict[str, Any]] = []
         page = 1
+        last_log = self._clock()
         while True:
             batch = self.local_stash_client.find_studios_updated_paginated(
                 page, LOCAL_STUDIOS_PER_PAGE
@@ -2376,6 +2407,13 @@ class StashCompleter:
             if not isinstance(batch, list) or not batch:
                 break
             local_studios.extend(s for s in batch if isinstance(s, dict))
+            self.logger.debug(
+                f"Studio backfill sync: loaded local Stash page {page} ({len(local_studios)} studio(s) so far)."
+            )
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Studio backfill sync: loading local studios — page {page} ({len(local_studios)} loaded)...",
+            )
             if len(batch) < LOCAL_STUDIOS_PER_PAGE:
                 break
             page += 1
@@ -2458,10 +2496,12 @@ class StashCompleter:
         progress_range: tuple[float, float] | None = None,
     ) -> int:
         watermark_dt = parse_iso_timestamp(watermark)
+        self.logger.info(f"Checking local studios updated since {watermark}...")
         changed_studios: list[dict[str, Any]] = []
         newest_updated_at: str | None = None
         page = 1
         reached_watermark = False
+        last_log = self._clock()
 
         while True:
             batch = self.local_stash_client.find_studios_updated_paginated(
@@ -2481,6 +2521,13 @@ class StashCompleter:
                     break
                 changed_studios.append(studio)
 
+            self.logger.debug(
+                f"Incremental studio sync: scanned local Stash page {page} ({len(changed_studios)} updated studio(s) so far)."
+            )
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Incremental studio sync: scanning local studios — page {page} ({len(changed_studios)} updated)...",
+            )
             if reached_watermark or len(batch) < LOCAL_STUDIOS_PER_PAGE:
                 break
             page += 1
@@ -2519,6 +2566,7 @@ class StashCompleter:
             return 0
 
         progress_step = max(1, total // 25)
+        last_log = self._clock()
         for idx, local_studio in enumerate(candidate_list, start=1):
             missing_studio = self._find_missing_studio_match(local_studio)
             if missing_studio is not None:
@@ -2536,6 +2584,10 @@ class StashCompleter:
                     updated_count += 1
             if idx % progress_step == 0 or idx == total:
                 self._report_progress(idx / total, progress_range)
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Incremental studio sync: {idx}/{total} checked ({updated_count} updated)...",
+            )
 
         if (
             self._cache is not None
@@ -2714,6 +2766,7 @@ class StashCompleter:
     def _sync_tags_from_local_backfill(
         self, progress_range: tuple[float, float] | None = None
     ) -> int:
+        self.logger.info("Loading missing Stash tags for backfill sync...")
         raw_missing = self.missing_stash_client.find_all_tags_for_sync()
         missing_tags = (
             [t for t in raw_missing if isinstance(t, dict)]
@@ -2729,6 +2782,7 @@ class StashCompleter:
         )
         local_tags: list[dict[str, Any]] = []
         page = 1
+        last_log = self._clock()
         while True:
             batch = self.local_stash_client.find_tags_updated_paginated(
                 page, LOCAL_SCENES_PER_PAGE
@@ -2736,6 +2790,13 @@ class StashCompleter:
             if not isinstance(batch, list) or not batch:
                 break
             local_tags.extend(t for t in batch if isinstance(t, dict))
+            self.logger.debug(
+                f"Tag backfill sync: loaded local Stash page {page} ({len(local_tags)} tag(s) so far)."
+            )
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Tag backfill sync: loading local tags — page {page} ({len(local_tags)} loaded)...",
+            )
             if len(batch) < LOCAL_SCENES_PER_PAGE:
                 break
             page += 1
@@ -2817,10 +2878,12 @@ class StashCompleter:
         progress_range: tuple[float, float] | None = None,
     ) -> int:
         watermark_dt = parse_iso_timestamp(watermark)
+        self.logger.info(f"Checking local tags updated since {watermark}...")
         changed_tags: list[dict[str, Any]] = []
         newest_updated_at: str | None = None
         page = 1
         reached_watermark = False
+        last_log = self._clock()
 
         while True:
             batch = self.local_stash_client.find_tags_updated_paginated(
@@ -2840,6 +2903,13 @@ class StashCompleter:
                     break
                 changed_tags.append(tag)
 
+            self.logger.debug(
+                f"Incremental tag sync: scanned local Stash page {page} ({len(changed_tags)} updated tag(s) so far)."
+            )
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Incremental tag sync: scanning local tags — page {page} ({len(changed_tags)} updated)...",
+            )
             if reached_watermark or len(batch) < LOCAL_SCENES_PER_PAGE:
                 break
             page += 1
@@ -2896,6 +2966,7 @@ class StashCompleter:
         updated_count = 0
         resolved_local_ids: dict[str, Any] = {}
         progress_step = max(1, total // 25)
+        last_log = self._clock()
         for idx, local_tag in enumerate(candidate_list, start=1):
             missing_tag = self._find_missing_tag_match(local_tag)
             if missing_tag is not None:
@@ -2912,6 +2983,10 @@ class StashCompleter:
                     updated_count += 1
             if idx % progress_step == 0 or idx == total:
                 self._report_progress(idx / total, progress_range)
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Incremental tag sync: {idx}/{total} checked ({updated_count} updated)...",
+            )
 
         if (
             self._cache is not None
@@ -2975,6 +3050,9 @@ class StashCompleter:
         all_studio_stash_ids = []
         seen_studio_ids: set[str] = set()
         studio_entries_by_id: dict[str, list[tuple[str, list[str]]]] = {}
+        self.logger.info(
+            f"Resolving studio hierarchies for {len(selected_studios)} selected studio(s)..."
+        )
         for root_studio in selected_studios:
             triggers = self._matching_configured_tags(root_studio)
             root_studio_stash_id = self._get_stash_id(root_studio)
@@ -3153,6 +3231,10 @@ class StashCompleter:
         resolved_tags: list[tuple[str, str]] = []
         seen_tag_ids: set[str] = set()
         tag_entries_by_stash_id: dict[str, list[tuple[str, list[str]]]] = {}
+        self.logger.info(
+            f"Resolving tag hierarchies under {len(resolved_parent_tags)} selection tag(s)..."
+        )
+        last_log = self._clock()
         for parent_tag_id, parent_tag_name in resolved_parent_tags:
             direct_children = self.local_stash_client.find_child_tags(parent_tag_id)
             if not direct_children:
@@ -3214,6 +3296,11 @@ class StashCompleter:
                         for sub in next_children:
                             if isinstance(sub, dict):
                                 queue.append((sub, next_via, False))
+
+                last_log = self._maybe_log_progress(
+                    last_log,
+                    f"Resolving tag hierarchies: {len(resolved_tags)} stashbox tag(s) resolved so far...",
+                )
 
         if not resolved_tags:
             self.logger.info("No tags with valid Stashbox IDs found.")

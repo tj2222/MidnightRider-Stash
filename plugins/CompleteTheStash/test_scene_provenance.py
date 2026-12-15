@@ -120,10 +120,9 @@ class TestSceneProvenanceHelpers(unittest.TestCase):
         )
         self.assertEqual(
             applied,
-            "[CompleteTheStash]\n"
             "Performer: Jane Doe [Completionist]\n"
             "Tag: POV [Watch]\n"
-            "---\n"
+            "--[CompleteTheStash]--\n"
             "Original text\n---\nMore user text",
         )
 
@@ -137,10 +136,9 @@ class TestSceneProvenanceHelpers(unittest.TestCase):
         )
         self.assertEqual(
             replaced,
-            "[CompleteTheStash]\n"
             "Performer: Jane Doe [Completionist]\n"
             "Studio: NetworkA [Completionist]\n"
-            "---\n"
+            "--[CompleteTheStash]--\n"
             "Original text\n---\nMore user text",
         )
 
@@ -150,13 +148,99 @@ class TestSceneProvenanceHelpers(unittest.TestCase):
             "Original text\n---\nMore user text",
         )
 
-        # Empty / None original description keeps --- delimiter
+        # Empty / None original description keeps --[CompleteTheStash]-- delimiter
         empty_body = apply_provenance_to_details(None, {"studio": "Studio A [Tag]"})
         self.assertEqual(
             empty_body,
-            "[CompleteTheStash]\nStudio: Studio A [Tag]\n---",
+            "Studio: Studio A [Tag]\n--[CompleteTheStash]--",
         )
         self.assertEqual(strip_provenance_header(empty_body), "")
+
+    def test_legacy_header_backward_compatibility_and_safe_stripping(self) -> None:
+        # Legacy [CompleteTheStash] ... --- (LF and CRLF) strips cleanly
+        legacy_lf = (
+            "[CompleteTheStash]\n"
+            "Performer: Jane Doe [Completionist]\n"
+            "Studio: Studio A [Tag]\n"
+            "---\n"
+            "Original text\n---\nMore user text"
+        )
+        self.assertEqual(strip_provenance_header(legacy_lf), "Original text\n---\nMore user text")
+        self.assertEqual(
+            strip_provenance_header("[CompleteTheStash]\nStudio: Studio A [Tag]\n---"),
+            "",
+        )
+
+        legacy_crlf = (
+            "[CompleteTheStash]\r\n"
+            "Performer: Jane Doe [Completionist]\r\n"
+            "---\r\n"
+            "Original CRLF body"
+        )
+        self.assertEqual(strip_provenance_header(legacy_crlf), "Original CRLF body")
+
+        new_crlf = (
+            "Performer: Jane Doe [Completionist]\r\n"
+            "--[CompleteTheStash]--\r\n"
+            "Original CRLF body"
+        )
+        self.assertEqual(strip_provenance_header(new_crlf), "Original CRLF body")
+
+        # Legacy scene migrates details on sync, then becomes a steady-state no-op
+        tag_ids = {"cts_performer": 901, "cts_studio": 902, "cts_tag": 903}
+        get_tag_id = lambda name: tag_ids[name]  # noqa: E731
+        legacy_scene = {
+            "id": 42,
+            "title": "Legacy Annotated",
+            "details": "[CompleteTheStash]\nPerformer: Jane Doe [i_like]\n---\nOriginal details",
+            "tags": [{"id": 10, "name": "HD"}, {"id": 901, "name": "cts_performer"}],
+            "custom_fields": {"cts_performer": "Jane Doe [i_like]"},
+        }
+        migrate_upd = compute_scene_provenance_update(
+            legacy_scene, "performer", "Jane Doe [i_like]", get_tag_id
+        )
+        self.assertEqual(
+            migrate_upd,
+            {
+                "id": 42,
+                "details": "Performer: Jane Doe [i_like]\n--[CompleteTheStash]--\nOriginal details",
+            },
+        )
+        legacy_scene["details"] = migrate_upd["details"]
+        self.assertIsNone(
+            compute_scene_provenance_update(
+                legacy_scene, "performer", "Jane Doe [i_like]", get_tag_id
+            )
+        )
+
+        # Clearing last source on a legacy scene restores exact body
+        legacy_clear_scene = {
+            "id": 43,
+            "title": "Legacy Clear",
+            "details": "[CompleteTheStash]\nPerformer: Old Perf [i_like]\n---\nOriginal details",
+            "tags": [{"id": 10, "name": "HD"}, {"id": 901, "name": "cts_performer"}],
+            "custom_fields": {"cts_performer": "Old Perf [i_like]"},
+        }
+        self.assertEqual(
+            compute_scene_provenance_update(
+                legacy_clear_scene, "performer", None, get_tag_id
+            ),
+            {
+                "id": 43,
+                "custom_fields": {"remove": ["cts_performer"]},
+                "details": "Original details",
+                "tag_ids": [10],
+            },
+        )
+
+        # Non-provenance user text is never stripped
+        for safe_text in (
+            "Normal description\n--[CompleteTheStash]--\nMore text",
+            "Performer: User wrote this\nNo footer here",
+            "--[CompleteTheStash]--\nBody with bare separator first",
+            "Performer: Incomplete\n",
+        ):
+            self.assertEqual(strip_provenance_header(safe_text), safe_text)
 
     def test_compute_update_backfill_merge_noop_update_and_clear(self) -> None:
         tag_ids = {"cts_performer": 901, "cts_studio": 902, "cts_tag": 903}
@@ -178,7 +262,7 @@ class TestSceneProvenanceHelpers(unittest.TestCase):
             {
                 "id": 1,
                 "custom_fields": {"partial": {"cts_performer": "Jane Doe [i_like]"}},
-                "details": "[CompleteTheStash]\nPerformer: Jane Doe [i_like]\n---\nOriginal details",
+                "details": "Performer: Jane Doe [i_like]\n--[CompleteTheStash]--\nOriginal details",
                 "tag_ids": [10, 901],
             },
         )
@@ -187,7 +271,7 @@ class TestSceneProvenanceHelpers(unittest.TestCase):
         annotated = {
             "id": 1,
             "title": "Scene 1",
-            "details": "[CompleteTheStash]\nPerformer: Jane Doe [i_like]\n---\nOriginal details",
+            "details": "Performer: Jane Doe [i_like]\n--[CompleteTheStash]--\nOriginal details",
             "tags": [{"id": 10, "name": "HD"}, {"id": 901, "name": "cts_performer"}],
             "custom_fields": {"cts_performer": "Jane Doe [i_like]", "unrelated": "keep"},
         }
@@ -207,10 +291,9 @@ class TestSceneProvenanceHelpers(unittest.TestCase):
                 "id": 1,
                 "custom_fields": {"partial": {"cts_studio": "NetworkA [Completionist]"}},
                 "details": (
-                    "[CompleteTheStash]\n"
                     "Performer: Jane Doe [i_like]\n"
                     "Studio: NetworkA [Completionist]\n"
-                    "---\n"
+                    "--[CompleteTheStash]--\n"
                     "Original details"
                 ),
                 "tag_ids": [10, 901, 902],
@@ -241,10 +324,9 @@ class TestSceneProvenanceHelpers(unittest.TestCase):
                 "id": 1,
                 "custom_fields": {"partial": {"cts_performer": "Jane Doe [i_want_to_complete_this]"}},
                 "details": (
-                    "[CompleteTheStash]\n"
                     "Performer: Jane Doe [i_want_to_complete_this]\n"
                     "Studio: NetworkA [Completionist]\n"
-                    "---\n"
+                    "--[CompleteTheStash]--\n"
                     "Original details"
                 ),
             },
@@ -257,7 +339,7 @@ class TestSceneProvenanceHelpers(unittest.TestCase):
             {
                 "id": 1,
                 "custom_fields": {"remove": ["cts_studio"]},
-                "details": "[CompleteTheStash]\nPerformer: Jane Doe [i_like]\n---\nOriginal details",
+                "details": "Performer: Jane Doe [i_like]\n--[CompleteTheStash]--\nOriginal details",
                 "tag_ids": [10, 901],
             },
         )
@@ -387,7 +469,7 @@ class TestStashCompleterProvenanceWorkflows(unittest.TestCase):
         self.assertEqual(created_payload["tag_ids"], [11, 901])
         self.assertEqual(
             created_payload["details"],
-            f"[CompleteTheStash]\nPerformer: {expected_val}\n---\nScene plot",
+            f"Performer: {expected_val}\n--[CompleteTheStash]--\nScene plot",
         )
 
         missing_stash.destroy_scene.assert_called_once_with(500)
@@ -395,7 +477,7 @@ class TestStashCompleterProvenanceWorkflows(unittest.TestCase):
             {
                 "id": 501,
                 "custom_fields": {"remove": ["cts_performer"]},
-                "details": "[CompleteTheStash]\nStudio: Kept Studio [i_like_this_performer]\n---\nBody",
+                "details": "Studio: Kept Studio [i_like_this_performer]\n--[CompleteTheStash]--\nBody",
                 "tag_ids": [11, 902],
             }
         )
@@ -438,7 +520,7 @@ class TestStashCompleterProvenanceWorkflows(unittest.TestCase):
             {
                 "id": 200,
                 "title": "Existing Scene",
-                "details": "[CompleteTheStash]\nPerformer: Jane Doe [Completionist]\n---\nKeep me",
+                "details": "Performer: Jane Doe [Completionist]\n--[CompleteTheStash]--\nKeep me",
                 "stash_ids": [{"endpoint": "ep", "stash_id": "sc-existing"}],
                 "tags": [{"id": 901, "name": "cts_performer"}],
                 "custom_fields": {"cts_performer": "Jane Doe [Completionist]"},
@@ -446,7 +528,7 @@ class TestStashCompleterProvenanceWorkflows(unittest.TestCase):
             {
                 "id": 201,
                 "title": "Old Studio-Only Scene",
-                "details": "[CompleteTheStash]\nStudio: Removed Studio [Completionist]\n---\nOld desc",
+                "details": "Studio: Removed Studio [Completionist]\n--[CompleteTheStash]--\nOld desc",
                 "stash_ids": [{"endpoint": "ep", "stash_id": "sc-removed-only"}],
                 "tags": [{"id": 902, "name": "cts_studio"}],
                 "custom_fields": {"cts_studio": "Removed Studio [Completionist]"},
@@ -455,10 +537,9 @@ class TestStashCompleterProvenanceWorkflows(unittest.TestCase):
                 "id": 202,
                 "title": "Shared Performer+Removed Studio Scene",
                 "details": (
-                    "[CompleteTheStash]\n"
                     "Performer: Jane Doe [Completionist]\n"
                     "Studio: Removed Studio [Completionist]\n"
-                    "---\nShared desc"
+                    "--[CompleteTheStash]--\nShared desc"
                 ),
                 "stash_ids": [{"endpoint": "ep", "stash_id": "sc-removed-shared"}],
                 "tags": [{"id": 901, "name": "cts_performer"}, {"id": 902, "name": "cts_studio"}],
@@ -499,7 +580,7 @@ class TestStashCompleterProvenanceWorkflows(unittest.TestCase):
         self.assertEqual(created_payload["tag_ids"], [902])
         self.assertEqual(
             created_payload["details"],
-            "[CompleteTheStash]\nStudio: SubStudioA (via NetworkA) [Completionist]\n---\nNew desc",
+            "Studio: SubStudioA (via NetworkA) [Completionist]\n--[CompleteTheStash]--\nNew desc",
         )
 
         missing_stash.destroy_scene.assert_called_once_with(201)
@@ -514,10 +595,9 @@ class TestStashCompleterProvenanceWorkflows(unittest.TestCase):
                 "id": 200,
                 "custom_fields": {"partial": {"cts_studio": "NetworkA [Completionist]"}},
                 "details": (
-                    "[CompleteTheStash]\n"
                     "Performer: Jane Doe [Completionist]\n"
                     "Studio: NetworkA [Completionist]\n"
-                    "---\nKeep me"
+                    "--[CompleteTheStash]--\nKeep me"
                 ),
                 "tag_ids": [901, 902],
             },
@@ -527,7 +607,7 @@ class TestStashCompleterProvenanceWorkflows(unittest.TestCase):
             {
                 "id": 202,
                 "custom_fields": {"remove": ["cts_studio"]},
-                "details": "[CompleteTheStash]\nPerformer: Jane Doe [Completionist]\n---\nShared desc",
+                "details": "Performer: Jane Doe [Completionist]\n--[CompleteTheStash]--\nShared desc",
                 "tag_ids": [901],
             },
         )
@@ -610,14 +690,14 @@ class TestStashCompleterProvenanceWorkflows(unittest.TestCase):
         self.assertIn(903, created_payload["tag_ids"])
         self.assertEqual(
             created_payload["details"],
-            f"[CompleteTheStash]\nTag: {expected_tag_val}\n---\nTag body",
+            f"Tag: {expected_tag_val}\n--[CompleteTheStash]--\nTag body",
         )
         missing_stash.destroy_scene.assert_called_once_with(300)
         missing_stash.update_scene.assert_called_once_with(
             {
                 "id": 301,
                 "custom_fields": {"remove": ["cts_tag"]},
-                "details": "[CompleteTheStash]\nStudio: StudioA\n---\nBody",
+                "details": "Studio: StudioA\n--[CompleteTheStash]--\nBody",
                 "tag_ids": [902],
             }
         )
@@ -855,10 +935,9 @@ class TestStashCompleterProvenanceWorkflows(unittest.TestCase):
                 "id": 999,
                 "custom_fields": {"partial": {"cts_studio": "Tracked Studio [Completionist]"}},
                 "details": (
-                    "[CompleteTheStash]\n"
                     "Performer: Alice [Completionist]\n"
                     "Studio: Tracked Studio [Completionist]\n"
-                    "---\nOriginal plot"
+                    "--[CompleteTheStash]--\nOriginal plot"
                 ),
                 "tag_ids": [12, 901, 902],
             },
@@ -869,11 +948,10 @@ class TestStashCompleterProvenanceWorkflows(unittest.TestCase):
                 "id": 999,
                 "custom_fields": {"partial": {"cts_tag": "POV [Completionist]"}},
                 "details": (
-                    "[CompleteTheStash]\n"
                     "Performer: Alice [Completionist]\n"
                     "Studio: Tracked Studio [Completionist]\n"
                     "Tag: POV [Completionist]\n"
-                    "---\nOriginal plot"
+                    "--[CompleteTheStash]--\nOriginal plot"
                 ),
                 "tag_ids": [12, 901, 902, 903],
             },

@@ -16,8 +16,10 @@ SOURCE_LABEL = {
     "studio": "Studio",
     "tag": "Tag",
 }
-HEADER_START = "[CompleteTheStash]"
-HEADER_END = "---"
+HEADER_END = "--[CompleteTheStash]--"
+LEGACY_HEADER_START = "[CompleteTheStash]"
+LEGACY_HEADER_END = "---"
+_SOURCE_LINE_PREFIXES = tuple(f"{SOURCE_LABEL[src]}: " for src in SOURCE_ORDER)
 
 
 def format_provenance_value(entries: list[tuple[str, Iterable[str]]]) -> str:
@@ -44,19 +46,22 @@ def format_provenance_value(entries: list[tuple[str, Iterable[str]]]) -> str:
 
 
 def strip_provenance_header(details: str | None) -> str:
-    """Strip an existing `[CompleteTheStash] ... ---` header block if present."""
+    """Strip an existing provenance header block (current or legacy format) if present."""
     if not details:
         return ""
 
-    if details.startswith(f"{HEADER_START}\r\n"):
-        prefix_len = len(HEADER_START) + 2
-    elif details.startswith(f"{HEADER_START}\n"):
-        prefix_len = len(HEADER_START) + 1
-    else:
-        return details
-
-    pos = prefix_len
     text_len = len(details)
+    if details.startswith(f"{LEGACY_HEADER_START}\r\n"):
+        pos = len(LEGACY_HEADER_START) + 2
+        is_legacy = True
+    elif details.startswith(f"{LEGACY_HEADER_START}\n"):
+        pos = len(LEGACY_HEADER_START) + 1
+        is_legacy = True
+    else:
+        pos = 0
+        is_legacy = False
+
+    saw_source_line = False
     while pos <= text_len:
         newline_idx = details.find("\n", pos)
         if newline_idx == -1:
@@ -65,11 +70,18 @@ def strip_provenance_header(details: str | None) -> str:
         else:
             line = details[pos:newline_idx].rstrip("\r")
             end_pos = newline_idx + 1
-            if line == HEADER_END and end_pos < text_len and details[end_pos : end_pos + 2] == "\r\n":
-                pass
 
-        if line == HEADER_END:
-            return details[end_pos:]
+        if is_legacy:
+            if line == LEGACY_HEADER_END:
+                return details[end_pos:]
+        else:
+            if line == HEADER_END:
+                return details[end_pos:] if saw_source_line else details
+            if line.startswith(_SOURCE_LINE_PREFIXES):
+                saw_source_line = True
+            else:
+                return details
+
         if newline_idx == -1:
             break
         pos = end_pos
@@ -78,7 +90,7 @@ def strip_provenance_header(details: str | None) -> str:
 
 
 def render_provenance_header(source_values: dict[str, str]) -> str:
-    """Render the multi-line `[CompleteTheStash] ... ---` header for non-empty sources."""
+    """Render the multi-line provenance header ending with `--[CompleteTheStash]--`."""
     lines: list[str] = []
     for src in SOURCE_ORDER:
         val = (source_values.get(src) or "").strip()
@@ -86,7 +98,7 @@ def render_provenance_header(source_values: dict[str, str]) -> str:
             lines.append(f"{SOURCE_LABEL[src]}: {val}")
     if not lines:
         return ""
-    return f"{HEADER_START}\n" + "\n".join(lines) + f"\n{HEADER_END}"
+    return "\n".join(lines) + f"\n{HEADER_END}"
 
 
 def apply_provenance_to_details(details: str | None, source_values: dict[str, str]) -> str:

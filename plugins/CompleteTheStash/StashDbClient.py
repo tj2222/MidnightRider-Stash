@@ -848,12 +848,32 @@ class StashDbClient(StashboxClient):
                     )
                     last_chunk_info = current_time
 
+        load_start = self._wall_clock()
+        last_load_log = load_start
+        logger.info(
+            f"Loading cached scenes for {len(unique_ids)} {entity_type}(s) from local SQLite cache..."
+        )
+
+        def _on_cache_load_progress(loaded: int, total: int) -> None:
+            nonlocal last_load_log
+            current = self._wall_clock()
+            if current - last_load_log >= PROGRESS_LOG_INTERVAL_SECONDS:
+                logger.info(
+                    f"Loading cached {entity_type} scenes from SQLite: {loaded}/{total} unique scene(s) loaded..."
+                )
+                last_load_log = current
+
+        scenes_by_entity = self._cache.get_scenes_for_entities(
+            self.endpoint,
+            entity_type,
+            unique_ids,
+            on_progress=_on_cache_load_progress,
+        )
+        elapsed = self._wall_clock() - load_start
         logger.debug(
-            f"StashDB {entity_type} sync finished; returning cached scenes for {len(unique_ids)} {entity_type}(s)."
+            f"StashDB {entity_type} cache load finished in {elapsed:.2f}s for {len(unique_ids)} {entity_type}(s)."
         )
-        return self._cache.get_scenes_for_entities(
-            self.endpoint, entity_type, unique_ids
-        )
+        return scenes_by_entity
 
     def _fetch_scenes_page(
         self, query_input: dict[str, Any]
