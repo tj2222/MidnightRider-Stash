@@ -46,7 +46,7 @@ _ensure_stashapi_stub()
 
 import CompleteTheStash  # noqa: E402
 from constants import LOCAL_SCENES_PER_PAGE  # noqa: E402
-from graphql_queries import SCENE_LOOKUP_FRAGMENT  # noqa: E402
+from graphql_queries import LOCAL_STUDIO_SYNC_FRAGMENT, SCENE_LOOKUP_FRAGMENT  # noqa: E402
 from LocalStashClient import LocalStashClient  # noqa: E402
 from MissingStashClient import MissingStashClient  # noqa: E402
 from SceneProvenance import has_other_source_provenance  # noqa: E402
@@ -222,7 +222,8 @@ class TestStudioSyncAndLocalCopy(unittest.TestCase):
                     "stash_id": "st-1",
                     "modifier": "EQUALS",
                 }
-            }
+            },
+            fragment=LOCAL_STUDIO_SYNC_FRAGMENT,
         )
 
         with patch("LocalStashClient.requests.Session") as session_cls:

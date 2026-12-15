@@ -3,11 +3,23 @@ from __future__ import annotations
 import copy
 import datetime
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
-from constants import LOCAL_SCENES_PER_PAGE, PERFORMERS_PER_PAGE, PROGRESS_LOG_INTERVAL_SECONDS
+from constants import (
+    LOCAL_SCENES_PER_PAGE,
+    LOCAL_STUDIOS_PER_PAGE,
+    PERFORMERS_PER_PAGE,
+    PROGRESS_LOG_INTERVAL_SECONDS,
+)
+from graphql_queries import (
+    LOCAL_STUDIO_SYNC_FRAGMENT,
+    LOCAL_TAG_SYNC_FRAGMENT,
+    MISSING_STUDIO_SYNC_FRAGMENT,
+    MISSING_TAG_SYNC_FRAGMENT,
+)
 from SceneProvenance import (
     SOURCE_KEY,
     apply_provenance_to_details,
@@ -39,6 +51,51 @@ def _is_timestamp_up_to_date(local_ts: str, synced_ts: str) -> bool:
 def _is_default_stash_image_url(image_url: str) -> bool:
     query = parse_qs(urlparse(image_url).query)
     return any(v.lower() == "true" for v in query.get("default", []))
+
+
+def _merge_stash_ids(
+    local_stash_ids: list[dict[str, str]] | None,
+    existing_stash_ids: list[dict[str, str]] | None = None,
+    required_endpoint: str | None = None,
+    required_stash_id: str | None = None,
+) -> list[dict[str, str]]:
+    """Merge local and existing stash_ids without duplicating endpoints or pairs."""
+    merged: list[dict[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    local_endpoints: set[str] = set()
+
+    for entry in local_stash_ids or []:
+        if not isinstance(entry, dict):
+            continue
+        ep = entry.get("endpoint")
+        sid = entry.get("stash_id")
+        if ep and sid:
+            pair = (str(ep), str(sid))
+            local_endpoints.add(pair[0])
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                merged.append({"endpoint": pair[0], "stash_id": pair[1]})
+
+    for entry in existing_stash_ids or []:
+        if not isinstance(entry, dict):
+            continue
+        ep = entry.get("endpoint")
+        sid = entry.get("stash_id")
+        if ep and sid:
+            pair = (str(ep), str(sid))
+            if pair[0] in local_endpoints:
+                continue
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                merged.append({"endpoint": pair[0], "stash_id": pair[1]})
+
+    if required_endpoint and required_stash_id:
+        pair = (str(required_endpoint), str(required_stash_id))
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            merged.append({"endpoint": pair[0], "stash_id": pair[1]})
+
+    return merged
 
 
 class StashCompleter:
@@ -457,7 +514,7 @@ class StashCompleter:
     def _convert_local_studio_to_missing_stash_input(
         self,
         local_studio: dict[str, Any],
-        stash_id: str,
+        stash_id: str | None = None,
         parent_studio_id: int | None = None,
     ) -> dict[str, Any]:
         endpoint = self.config.get("stashboxEndpoint")
@@ -477,17 +534,13 @@ class StashCompleter:
             if field in local_studio and local_studio[field] is not None:
                 studio_input[field] = copy.deepcopy(local_studio[field])
 
-        copied_stash_ids = [
-            copy.deepcopy(entry)
-            for entry in (local_studio.get("stash_ids") or [])
-            if isinstance(entry, dict)
-        ]
-        if not any(
-            entry.get("stash_id") == stash_id and entry.get("endpoint") == endpoint
-            for entry in copied_stash_ids
-        ):
-            copied_stash_ids.append({"stash_id": stash_id, "endpoint": endpoint})
-        studio_input["stash_ids"] = copied_stash_ids
+        copied_stash_ids = _merge_stash_ids(
+            local_studio.get("stash_ids"),
+            required_endpoint=endpoint if (stash_id and endpoint) else None,
+            required_stash_id=stash_id if (stash_id and endpoint) else None,
+        )
+        if copied_stash_ids:
+            studio_input["stash_ids"] = copied_stash_ids
 
         if local_studio.get("tags"):
             studio_input["tag_ids"] = [
@@ -513,15 +566,186 @@ class StashCompleter:
                 image_data = self.local_stash_client.download_studio_image(local_studio)
                 if isinstance(image_data, str) and image_data:
                     studio_input["image"] = image_data
-            if not studio_input.get("image"):
+            if not studio_input.get("image") and stash_id:
                 studio_image = self.stashbox_client.query_studio_image(stash_id)
                 if isinstance(studio_image, str) and studio_image:
                     studio_input["image"] = studio_image
 
         return studio_input
 
+    def _missing_item_conflicts_with_local(
+        self, missing_item: dict[str, Any], local_stash_id: str | None
+    ) -> bool:
+        missing_sid = self._get_stash_id(missing_item)
+        return bool(missing_sid and missing_sid != local_stash_id)
+
+    def _find_missing_studio_match(
+        self,
+        local_studio: dict[str, Any],
+        missing_by_stash_id: dict[str, dict[str, Any]] | None = None,
+        missing_by_name: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any] | None:
+        endpoint = self.config.get("stashboxEndpoint")
+        local_sid = self._get_stash_id(local_studio)
+        if local_sid and endpoint:
+            if missing_by_stash_id is not None:
+                found = missing_by_stash_id.get(local_sid)
+                if found is not None:
+                    return found
+            else:
+                studios = self.missing_stash_client.find_studios(
+                    {
+                        "stash_id_endpoint": {
+                            "stash_id": local_sid,
+                            "endpoint": endpoint,
+                            "modifier": "EQUALS",
+                        }
+                    },
+                    fragment=MISSING_STUDIO_SYNC_FRAGMENT,
+                )
+                if isinstance(studios, list) and studios and isinstance(studios[0], dict):
+                    return studios[0]
+
+        name = local_studio.get("name")
+        if not isinstance(name, str) or not name:
+            return None
+        name_lower = name.casefold()
+        candidates: list[dict[str, Any]] = []
+        if missing_by_name is not None:
+            candidates = missing_by_name.get(name_lower, [])
+        else:
+            found_by_name = self.missing_stash_client.find_studios(
+                {"name": {"value": name, "modifier": "EQUALS"}},
+                fragment=MISSING_STUDIO_SYNC_FRAGMENT,
+            )
+            if isinstance(found_by_name, list):
+                candidates = [
+                    item
+                    for item in found_by_name
+                    if isinstance(item, dict)
+                    and (item.get("name") or "").casefold() == name_lower
+                ]
+
+        for candidate in candidates:
+            if not self._missing_item_conflicts_with_local(candidate, local_sid):
+                return candidate
+        return None
+
+    def _ensure_local_studio_in_missing_stash(
+        self,
+        local_studio_or_id: dict[str, Any] | int | str,
+        visiting: set[str] | None = None,
+        local_by_id: dict[str, dict[str, Any]] | None = None,
+        missing_by_stash_id: dict[str, dict[str, Any]] | None = None,
+        missing_by_name: dict[str, list[dict[str, Any]]] | None = None,
+        resolved_local_ids: dict[str, int] | None = None,
+    ) -> int | None:
+        if visiting is None:
+            visiting = set()
+
+        local_studio: dict[str, Any] | None
+        if isinstance(local_studio_or_id, dict):
+            local_studio = local_studio_or_id
+            local_id = local_studio.get("id")
+        else:
+            local_id = local_studio_or_id
+            local_id_str = str(local_id)
+            if resolved_local_ids is not None and local_id_str in resolved_local_ids:
+                return resolved_local_ids[local_id_str]
+            if local_by_id is not None and local_id_str in local_by_id:
+                local_studio = local_by_id[local_id_str]
+            else:
+                fetched = self.local_stash_client.find_studio_by_id(local_id)
+                local_studio = fetched if isinstance(fetched, dict) else None
+
+        if not isinstance(local_studio, dict):
+            return None
+
+        local_id = local_studio.get("id")
+        local_id_str = str(local_id) if local_id is not None else None
+        if local_id_str is not None:
+            if resolved_local_ids is not None and local_id_str in resolved_local_ids:
+                return resolved_local_ids[local_id_str]
+            if local_id_str in visiting:
+                self.logger.warning(
+                    f"Detected studio hierarchy cycle involving '{local_studio.get('name')}'; skipping parent link."
+                )
+                return None
+
+        local_sid = self._get_stash_id(local_studio)
+        if local_sid and local_sid in self._missing_studio_id_cache:
+            cached = self._missing_studio_id_cache[local_sid]
+            if resolved_local_ids is not None and local_id_str is not None:
+                resolved_local_ids[local_id_str] = cached
+            return cached
+
+        existing_missing = self._find_missing_studio_match(
+            local_studio,
+            missing_by_stash_id=missing_by_stash_id,
+            missing_by_name=missing_by_name,
+        )
+        if existing_missing is not None:
+            missing_id = existing_missing["id"]
+            if local_sid:
+                self._missing_studio_id_cache[local_sid] = missing_id
+            if resolved_local_ids is not None and local_id_str is not None:
+                resolved_local_ids[local_id_str] = missing_id
+            return missing_id
+
+        next_visiting = set(visiting)
+        if local_id_str is not None:
+            next_visiting.add(local_id_str)
+
+        parent_missing_id: int | None = None
+        local_parent = local_studio.get("parent_studio")
+        if isinstance(local_parent, dict) and local_parent.get("id") is not None:
+            parent_missing_id = self._ensure_local_studio_in_missing_stash(
+                local_parent["id"],
+                visiting=next_visiting,
+                local_by_id=local_by_id,
+                missing_by_stash_id=missing_by_stash_id,
+                missing_by_name=missing_by_name,
+                resolved_local_ids=resolved_local_ids,
+            )
+
+        studio_input = self._convert_local_studio_to_missing_stash_input(
+            local_studio, stash_id=local_sid, parent_studio_id=parent_missing_id
+        )
+        created_studio = self.missing_stash_client.create_studio(studio_input)
+        if isinstance(created_studio, dict) and created_studio.get("id") is not None:
+            missing_id = created_studio["id"]
+            if local_sid:
+                self._missing_studio_id_cache[local_sid] = missing_id
+            if resolved_local_ids is not None and local_id_str is not None:
+                resolved_local_ids[local_id_str] = missing_id
+            if isinstance(local_studio.get("name"), str) and local_studio["name"]:
+                created_record = {
+                    "id": missing_id,
+                    "name": studio_input.get("name") or local_studio["name"],
+                    "stash_ids": studio_input.get("stash_ids") or [],
+                    "parent_studio": {"id": parent_missing_id} if parent_missing_id else None,
+                    "tags": [],
+                    "urls": studio_input.get("urls") or [],
+                    "aliases": studio_input.get("aliases") or [],
+                    "details": studio_input.get("details") or "",
+                }
+                if missing_by_stash_id is not None and local_sid:
+                    missing_by_stash_id[local_sid] = created_record
+                if missing_by_name is not None:
+                    missing_by_name.setdefault(
+                        created_record["name"].casefold(), []
+                    ).append(created_record)
+            self.logger.info(
+                f"Studio created from local Stash: {studio_input.get('name', local_studio.get('name'))}"
+            )
+            return missing_id
+        return None
+
     def get_or_create_studio_by_stash_id(
-        self, studio, parent_studio_id: int | None = None
+        self,
+        studio,
+        parent_studio_id: int | None = None,
+        stashbox_parent: dict[str, Any] | None = None,
     ):
         stash_id = studio["id"]
         studio_name = studio["name"]
@@ -558,8 +782,25 @@ class StashCompleter:
             else None
         )
         if isinstance(local_studio, dict):
+            effective_parent_id = parent_studio_id
+            local_parent = local_studio.get("parent_studio")
+            if isinstance(local_parent, dict) and local_parent.get("id") is not None:
+                visiting = (
+                    {str(local_studio["id"])}
+                    if local_studio.get("id") is not None
+                    else set()
+                )
+                effective_parent_id = self._ensure_local_studio_in_missing_stash(
+                    local_parent["id"],
+                    visiting=visiting,
+                )
+            elif effective_parent_id is None and stashbox_parent:
+                effective_parent_id = self.get_or_create_studio_by_stash_id(
+                    stashbox_parent
+                )
+
             studio_create_input = self._convert_local_studio_to_missing_stash_input(
-                local_studio, stash_id, parent_studio_id=parent_studio_id
+                local_studio, stash_id, parent_studio_id=effective_parent_id
             )
             studio_create_input.setdefault("name", studio_name)
             self.logger.debug(
@@ -579,6 +820,9 @@ class StashCompleter:
                 f"Failed to create studio '{studio_create_input['name']}' from local Stash; "
                 f"falling back to Stashbox data."
             )
+
+        if parent_studio_id is None and stashbox_parent:
+            parent_studio_id = self.get_or_create_studio_by_stash_id(stashbox_parent)
 
         studio_create_input = {
             "name": studio_name,
@@ -1229,18 +1473,13 @@ class StashCompleter:
                     continue
 
             studio = scene.get("studio")
-            scene_studio_id = None
-            if studio:
-                parent_studio_id = None
-                parent_studio = studio.get("parent")
-                if parent_studio:
-                    parent_studio_id = self.get_or_create_studio_by_stash_id(
-                        parent_studio
-                    )
-
-                scene_studio_id = self.get_or_create_studio_by_stash_id(
-                    studio, parent_studio_id
+            scene_studio_id = (
+                self.get_or_create_studio_by_stash_id(
+                    studio, stashbox_parent=studio.get("parent")
                 )
+                if studio
+                else None
+            )
 
             created_scene_id = self.create_scene(
                 scene,
@@ -1763,6 +2002,939 @@ class StashCompleter:
                 unique.append(scene)
         return unique
 
+    def _ensure_local_tag_in_missing_stash(
+        self,
+        local_tag_or_id: dict[str, Any] | int | str,
+        visiting: set[str] | None = None,
+        local_by_id: dict[str, dict[str, Any]] | None = None,
+        missing_by_stash_id: dict[str, dict[str, Any]] | None = None,
+        missing_by_name: dict[str, list[dict[str, Any]]] | None = None,
+        resolved_local_ids: dict[str, Any] | None = None,
+    ) -> Any | None:
+        if visiting is None:
+            visiting = set()
+
+        local_tag: dict[str, Any] | None
+        if isinstance(local_tag_or_id, dict):
+            local_tag = local_tag_or_id
+            local_id = local_tag.get("id")
+        else:
+            local_id = local_tag_or_id
+            local_id_str = str(local_id)
+            if resolved_local_ids is not None and local_id_str in resolved_local_ids:
+                return resolved_local_ids[local_id_str]
+            if local_by_id is not None and local_id_str in local_by_id:
+                local_tag = local_by_id[local_id_str]
+            else:
+                fetched = self.local_stash_client.find_tag_by_id(local_id)
+                local_tag = fetched if isinstance(fetched, dict) else None
+
+        if not isinstance(local_tag, dict):
+            return None
+
+        local_id = local_tag.get("id")
+        local_id_str = str(local_id) if local_id is not None else None
+        if local_id_str is not None:
+            if resolved_local_ids is not None and local_id_str in resolved_local_ids:
+                return resolved_local_ids[local_id_str]
+            if local_id_str in visiting:
+                self.logger.warning(
+                    f"Detected tag hierarchy cycle involving '{local_tag.get('name')}'; skipping parent link."
+                )
+                return None
+
+        local_sid = self._get_stash_id(local_tag)
+        existing_missing = self._find_missing_tag_match(
+            local_tag,
+            missing_by_stash_id=missing_by_stash_id,
+            missing_by_name=missing_by_name,
+        )
+        if existing_missing is not None:
+            missing_id = existing_missing["id"]
+            if resolved_local_ids is not None and local_id_str is not None:
+                resolved_local_ids[local_id_str] = missing_id
+            return missing_id
+
+        next_visiting = set(visiting)
+        if local_id_str is not None:
+            next_visiting.add(local_id_str)
+
+        parent_ids: list[Any] = []
+        seen_parent_strs: set[str] = set()
+        for local_parent in local_tag.get("parents") or []:
+            if not isinstance(local_parent, dict) or local_parent.get("id") is None:
+                continue
+            parent_missing_id = self._ensure_local_tag_in_missing_stash(
+                local_parent["id"],
+                visiting=next_visiting,
+                local_by_id=local_by_id,
+                missing_by_stash_id=missing_by_stash_id,
+                missing_by_name=missing_by_name,
+                resolved_local_ids=resolved_local_ids,
+            )
+            if parent_missing_id is not None and str(parent_missing_id) not in seen_parent_strs:
+                seen_parent_strs.add(str(parent_missing_id))
+                parent_ids.append(parent_missing_id)
+
+        tag_name = local_tag.get("name")
+        if not isinstance(tag_name, str) or not tag_name:
+            return None
+
+        tag_create_input: dict[str, Any] = {
+            "name": tag_name,
+            "sort_name": local_tag.get("sort_name") or "",
+            "aliases": list(local_tag.get("aliases") or []),
+            "description": local_tag.get("description") or "",
+        }
+        copied_stash_ids = _merge_stash_ids(local_tag.get("stash_ids"))
+        if copied_stash_ids:
+            tag_create_input["stash_ids"] = copied_stash_ids
+        if parent_ids:
+            tag_create_input["parent_ids"] = parent_ids
+
+        created_tag = self.missing_stash_client.create_tag(tag_create_input)
+        if isinstance(created_tag, dict) and created_tag.get("id") is not None:
+            missing_id = created_tag["id"]
+            self._missing_tag_id_cache[tag_name.casefold()] = missing_id
+            if resolved_local_ids is not None and local_id_str is not None:
+                resolved_local_ids[local_id_str] = missing_id
+            created_record = {
+                "id": missing_id,
+                "name": tag_name,
+                "sort_name": tag_create_input["sort_name"],
+                "aliases": tag_create_input["aliases"],
+                "description": tag_create_input["description"],
+                "stash_ids": copied_stash_ids,
+                "parents": [{"id": pid} for pid in parent_ids],
+            }
+            if missing_by_stash_id is not None and local_sid:
+                missing_by_stash_id[local_sid] = created_record
+            if missing_by_name is not None:
+                missing_by_name.setdefault(tag_name.casefold(), []).append(created_record)
+            self.logger.debug(f"Created parent tag from local Stash: {tag_name}")
+            return missing_id
+        return None
+
+    def _find_missing_tag_match(
+        self,
+        local_tag: dict[str, Any],
+        missing_by_stash_id: dict[str, dict[str, Any]] | None = None,
+        missing_by_name: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any] | None:
+        endpoint = self.config.get("stashboxEndpoint")
+        local_sid = self._get_stash_id(local_tag)
+        if local_sid and endpoint:
+            if missing_by_stash_id is not None:
+                found = missing_by_stash_id.get(local_sid)
+                if found is not None:
+                    return found
+            else:
+                found_tags = self.missing_stash_client.find_tags_by_stash_id(endpoint, local_sid)
+                if isinstance(found_tags, list) and found_tags and isinstance(found_tags[0], dict):
+                    return found_tags[0]
+
+        name = local_tag.get("name")
+        if not isinstance(name, str) or not name:
+            return None
+        name_lower = name.casefold()
+        candidates: list[dict[str, Any]] = []
+        if missing_by_name is not None:
+            candidates = missing_by_name.get(name_lower, [])
+        else:
+            found_by_name = self.missing_stash_client.find_tag_by_name_for_sync(name)
+            if isinstance(found_by_name, dict) and (found_by_name.get("name") or "").casefold() == name_lower:
+                candidates = [found_by_name]
+
+        for candidate in candidates:
+            if not self._missing_item_conflicts_with_local(candidate, local_sid):
+                return candidate
+        return None
+
+    def _build_studio_update_payload(
+        self,
+        local_studio: dict[str, Any],
+        missing_studio: dict[str, Any],
+        resolved_parent_id: Any | None,
+        force_image_sync: bool,
+    ) -> dict[str, Any] | None:
+        desired_name = local_studio.get("name") or missing_studio.get("name") or ""
+        desired_urls = list(local_studio.get("urls") or [])
+        desired_aliases = list(local_studio.get("aliases") or [])
+        desired_details = local_studio.get("details") or ""
+        desired_stash_ids = _merge_stash_ids(
+            local_studio.get("stash_ids"), missing_studio.get("stash_ids")
+        )
+
+        desired_tag_ids: list[Any] = []
+        seen_tag_id_strs: set[str] = set()
+        for tag in local_studio.get("tags") or []:
+            if not isinstance(tag, dict) or not tag.get("name"):
+                continue
+            tid = self._get_missing_tag_id(
+                tag["name"], stash_ids=self._extract_tag_stash_ids(tag)
+            )
+            if str(tid) not in seen_tag_id_strs:
+                seen_tag_id_strs.add(str(tid))
+                desired_tag_ids.append(tid)
+
+        current_name = missing_studio.get("name") or ""
+        current_urls = list(missing_studio.get("urls") or [])
+        current_aliases = list(missing_studio.get("aliases") or [])
+        current_details = missing_studio.get("details") or ""
+        current_parent_id = (missing_studio.get("parent_studio") or {}).get("id")
+        current_parent_cmp = str(current_parent_id) if current_parent_id is not None else None
+        desired_parent_cmp = str(resolved_parent_id) if resolved_parent_id is not None else None
+        current_stash_pairs = {
+            (e["endpoint"], e["stash_id"])
+            for e in _merge_stash_ids(missing_studio.get("stash_ids"))
+        }
+        desired_stash_pairs = {(e["endpoint"], e["stash_id"]) for e in desired_stash_ids}
+        current_tag_strs = {
+            str(tag["id"])
+            for tag in (missing_studio.get("tags") or [])
+            if isinstance(tag, dict) and tag.get("id") is not None
+        }
+
+        non_image_changed = any(
+            [
+                desired_name != current_name,
+                desired_urls != current_urls,
+                desired_aliases != current_aliases,
+                desired_details != current_details,
+                desired_parent_cmp != current_parent_cmp,
+                desired_stash_pairs != current_stash_pairs,
+                seen_tag_id_strs != current_tag_strs,
+            ]
+        )
+
+        local_img_path = local_studio.get("image_path")
+        has_local_img = (
+            isinstance(local_img_path, str)
+            and bool(local_img_path)
+            and not _is_default_stash_image_url(local_img_path)
+        )
+        missing_img_path = missing_studio.get("image_path")
+        missing_needs_img = (
+            not isinstance(missing_img_path, str)
+            or not missing_img_path
+            or _is_default_stash_image_url(missing_img_path)
+        )
+        should_sync_image = has_local_img and (force_image_sync or missing_needs_img)
+
+        if not non_image_changed and not should_sync_image:
+            return None
+
+        image_data: str | None = None
+        if should_sync_image:
+            downloaded = self.local_stash_client.download_studio_image(local_studio)
+            if isinstance(downloaded, str) and downloaded:
+                image_data = downloaded
+            elif not non_image_changed:
+                return None
+
+        payload: dict[str, Any] = {
+            "id": missing_studio["id"],
+            "name": desired_name,
+            "urls": desired_urls,
+            "aliases": desired_aliases,
+            "details": desired_details,
+            "stash_ids": desired_stash_ids,
+            "tag_ids": desired_tag_ids,
+        }
+        if resolved_parent_id is not None or current_parent_id is not None:
+            payload["parent_id"] = resolved_parent_id
+        if image_data is not None:
+            payload["image"] = image_data
+        return payload
+
+    def _sync_single_local_studio(
+        self,
+        local_studio: dict[str, Any],
+        missing_studio: dict[str, Any],
+        force_image_sync: bool,
+        local_by_id: dict[str, dict[str, Any]] | None = None,
+        missing_by_stash_id: dict[str, dict[str, Any]] | None = None,
+        missing_by_name: dict[str, list[dict[str, Any]]] | None = None,
+        resolved_local_ids: dict[str, int] | None = None,
+    ) -> bool:
+        resolved_parent_id: Any | None = None
+        local_parent = local_studio.get("parent_studio")
+        if isinstance(local_parent, dict) and local_parent.get("id") is not None:
+            visiting = (
+                {str(local_studio["id"])}
+                if local_studio.get("id") is not None
+                else set()
+            )
+            resolved_parent_id = self._ensure_local_studio_in_missing_stash(
+                local_parent["id"],
+                visiting=visiting,
+                local_by_id=local_by_id,
+                missing_by_stash_id=missing_by_stash_id,
+                missing_by_name=missing_by_name,
+                resolved_local_ids=resolved_local_ids,
+            )
+
+        payload = self._build_studio_update_payload(
+            local_studio,
+            missing_studio,
+            resolved_parent_id,
+            force_image_sync=force_image_sync,
+        )
+        if payload is None:
+            return False
+
+        try:
+            self.missing_stash_client.update_studio(payload)
+        except Exception as exc:
+            self.logger.warning(
+                f"Failed to update missing studio '{missing_studio.get('name')}' (ID: {missing_studio.get('id')}): {exc}"
+            )
+            return False
+
+        missing_studio["name"] = payload["name"]
+        missing_studio["urls"] = payload["urls"]
+        missing_studio["aliases"] = payload["aliases"]
+        missing_studio["details"] = payload["details"]
+        missing_studio["stash_ids"] = payload["stash_ids"]
+        missing_studio["tags"] = [{"id": tid} for tid in payload["tag_ids"]]
+        if "parent_id" in payload:
+            missing_studio["parent_studio"] = (
+                {"id": payload["parent_id"]} if payload["parent_id"] is not None else None
+            )
+        if "image" in payload:
+            missing_studio["image_path"] = local_studio.get("image_path") or missing_studio.get("image_path")
+        local_sid = self._get_stash_id(local_studio)
+        if local_sid and missing_studio.get("id") is not None:
+            self._missing_studio_id_cache[local_sid] = missing_studio["id"]
+        self.logger.debug(
+            f"Updated missing studio '{payload['name']}' (ID: {missing_studio['id']}) from local Stash."
+        )
+        return True
+
+    def _sync_studios_from_local(
+        self, progress_range: tuple[float, float] | None = None
+    ) -> int:
+        endpoint = self.config.get("stashboxEndpoint")
+        watermark_key = getattr(self.missing_stash_client, "address", "default")
+        if self._cache is not None and endpoint:
+            hit, watermark = self._cache.get_metadata(
+                endpoint,
+                "local_studio_sync_watermark",
+                watermark_key,
+                ttl_seconds=None,
+            )
+            if hit and isinstance(watermark, str) and watermark:
+                return self._sync_studios_from_local_incremental(
+                    endpoint, watermark_key, watermark, progress_range=progress_range
+                )
+
+        initial_watermark: str | None = None
+        if self._cache is not None and endpoint:
+            try:
+                latest = self.local_stash_client.find_studios_updated_paginated(1, 1)
+                if isinstance(latest, list) and latest and isinstance(latest[0], dict):
+                    initial_watermark = latest[0].get("updated_at")
+            except Exception as exc:
+                self.logger.debug(
+                    f"Could not peek initial local studio sync watermark ({exc}); skipping watermark save."
+                )
+
+        updated_count = self._sync_studios_from_local_backfill(progress_range=progress_range)
+        if self._cache is not None and endpoint and initial_watermark:
+            self._cache.set_metadata(
+                endpoint,
+                "local_studio_sync_watermark",
+                watermark_key,
+                initial_watermark,
+                time.time(),
+            )
+            self.logger.debug(f"Saved initial local studio sync watermark: {initial_watermark}")
+        return updated_count
+
+    def _sync_studios_from_local_backfill(
+        self, progress_range: tuple[float, float] | None = None
+    ) -> int:
+        raw_missing = self.missing_stash_client.find_all_studios_for_sync()
+        missing_studios = (
+            [s for s in raw_missing if isinstance(s, dict)]
+            if isinstance(raw_missing, list)
+            else []
+        )
+        if not missing_studios:
+            self._report_progress(1.0, progress_range)
+            return 0
+
+        self.logger.info(
+            f"Backfilling metadata & hierarchies across {len(missing_studios)} missing Stash studio(s)..."
+        )
+        local_studios: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            batch = self.local_stash_client.find_studios_updated_paginated(
+                page, LOCAL_STUDIOS_PER_PAGE
+            )
+            if not isinstance(batch, list) or not batch:
+                break
+            local_studios.extend(s for s in batch if isinstance(s, dict))
+            if len(batch) < LOCAL_STUDIOS_PER_PAGE:
+                break
+            page += 1
+
+        if not local_studios:
+            self._report_progress(1.0, progress_range)
+            return 0
+
+        local_by_id: dict[str, dict[str, Any]] = {}
+        local_by_stash_id: dict[str, dict[str, Any]] = {}
+        local_by_name: dict[str, list[dict[str, Any]]] = {}
+        for studio in local_studios:
+            if studio.get("id") is not None:
+                local_by_id[str(studio["id"])] = studio
+            sid = self._get_stash_id(studio)
+            if sid and sid not in local_by_stash_id:
+                local_by_stash_id[sid] = studio
+            if isinstance(studio.get("name"), str) and studio["name"]:
+                local_by_name.setdefault(studio["name"].casefold(), []).append(studio)
+
+        missing_by_stash_id: dict[str, dict[str, Any]] = {}
+        missing_by_name: dict[str, list[dict[str, Any]]] = {}
+        resolved_local_ids: dict[str, int] = {}
+        for missing_studio in missing_studios:
+            sid = self._get_stash_id(missing_studio)
+            if sid and sid not in missing_by_stash_id:
+                missing_by_stash_id[sid] = missing_studio
+            if isinstance(missing_studio.get("name"), str) and missing_studio["name"]:
+                missing_by_name.setdefault(
+                    missing_studio["name"].casefold(), []
+                ).append(missing_studio)
+
+        updated_count = 0
+        total = len(missing_studios)
+        progress_step = max(1, total // 25)
+        last_log = self._clock()
+        for idx, missing_studio in enumerate(missing_studios, start=1):
+            missing_sid = self._get_stash_id(missing_studio)
+            local_match = local_by_stash_id.get(missing_sid) if missing_sid else None
+            if local_match is None and isinstance(missing_studio.get("name"), str):
+                for candidate in local_by_name.get(missing_studio["name"].casefold(), []):
+                    if not self._missing_item_conflicts_with_local(
+                        missing_studio, self._get_stash_id(candidate)
+                    ):
+                        local_match = candidate
+                        break
+            if local_match is not None:
+                if local_match.get("id") is not None and missing_studio.get("id") is not None:
+                    resolved_local_ids.setdefault(
+                        str(local_match["id"]), missing_studio["id"]
+                    )
+                if self._sync_single_local_studio(
+                    local_match,
+                    missing_studio,
+                    force_image_sync=False,
+                    local_by_id=local_by_id,
+                    missing_by_stash_id=missing_by_stash_id,
+                    missing_by_name=missing_by_name,
+                    resolved_local_ids=resolved_local_ids,
+                ):
+                    updated_count += 1
+            if idx % progress_step == 0 or idx == total:
+                self._report_progress(idx / total, progress_range)
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Studio backfill sync: {idx}/{total} checked ({updated_count} updated)...",
+            )
+
+        self._report_progress(1.0, progress_range)
+        self.logger.info(
+            f"Studio backfill sync complete: checked {total} studio(s) ({updated_count} updated)."
+        )
+        return updated_count
+
+    def _sync_studios_from_local_incremental(
+        self,
+        endpoint: str,
+        watermark_key: str,
+        watermark: str,
+        progress_range: tuple[float, float] | None = None,
+    ) -> int:
+        watermark_dt = parse_iso_timestamp(watermark)
+        changed_studios: list[dict[str, Any]] = []
+        newest_updated_at: str | None = None
+        page = 1
+        reached_watermark = False
+
+        while True:
+            batch = self.local_stash_client.find_studios_updated_paginated(
+                page, LOCAL_STUDIOS_PER_PAGE
+            )
+            if not isinstance(batch, list) or not batch:
+                break
+            if page == 1 and isinstance(batch[0], dict):
+                newest_updated_at = batch[0].get("updated_at")
+
+            for studio in batch:
+                if not isinstance(studio, dict):
+                    continue
+                studio_updated = studio.get("updated_at")
+                if studio_updated and parse_iso_timestamp(studio_updated) < watermark_dt:
+                    reached_watermark = True
+                    break
+                changed_studios.append(studio)
+
+            if reached_watermark or len(batch) < LOCAL_STUDIOS_PER_PAGE:
+                break
+            page += 1
+
+        candidates_by_id: dict[str, dict[str, Any]] = {}
+        candidate_list: list[dict[str, Any]] = []
+        for studio in changed_studios:
+            sid_key = str(studio.get("id")) if studio.get("id") is not None else None
+            if sid_key and sid_key not in candidates_by_id:
+                candidates_by_id[sid_key] = studio
+                candidate_list.append(studio)
+            elif sid_key is None:
+                candidate_list.append(studio)
+
+            if studio.get("child_studios") and studio.get("id") is not None:
+                children = self.local_stash_client.find_child_studios(
+                    studio["id"], fragment=LOCAL_STUDIO_SYNC_FRAGMENT
+                )
+                if isinstance(children, list):
+                    for child in children:
+                        if not isinstance(child, dict) or child.get("id") is None:
+                            continue
+                        child_key = str(child["id"])
+                        if child_key not in candidates_by_id:
+                            candidates_by_id[child_key] = child
+                            candidate_list.append(child)
+
+        updated_count = 0
+        resolved_local_ids: dict[str, int] = {}
+        total = len(candidate_list)
+        if not total:
+            self.logger.info(
+                f"Incremental studio sync complete: no local studios updated since {watermark} (0 updated)."
+            )
+            self._report_progress(1.0, progress_range)
+            return 0
+
+        progress_step = max(1, total // 25)
+        for idx, local_studio in enumerate(candidate_list, start=1):
+            missing_studio = self._find_missing_studio_match(local_studio)
+            if missing_studio is not None:
+                if local_studio.get("id") is not None and missing_studio.get("id") is not None:
+                    resolved_local_ids.setdefault(
+                        str(local_studio["id"]), missing_studio["id"]
+                    )
+                if self._sync_single_local_studio(
+                    local_studio,
+                    missing_studio,
+                    force_image_sync=True,
+                    local_by_id=candidates_by_id,
+                    resolved_local_ids=resolved_local_ids,
+                ):
+                    updated_count += 1
+            if idx % progress_step == 0 or idx == total:
+                self._report_progress(idx / total, progress_range)
+
+        if (
+            self._cache is not None
+            and newest_updated_at
+            and parse_iso_timestamp(newest_updated_at) > watermark_dt
+        ):
+            self._cache.set_metadata(
+                endpoint,
+                "local_studio_sync_watermark",
+                watermark_key,
+                newest_updated_at,
+                time.time(),
+            )
+            self.logger.debug(
+                f"Advanced local studio sync watermark to {newest_updated_at}."
+            )
+
+        self._report_progress(1.0, progress_range)
+        self.logger.info(
+            f"Incremental studio sync complete: checked {total} local studio(s) since {watermark} ({updated_count} updated)."
+        )
+        return updated_count
+
+    def _build_tag_update_payload(
+        self,
+        local_tag: dict[str, Any],
+        missing_tag: dict[str, Any],
+        resolved_parent_ids: list[Any],
+    ) -> dict[str, Any] | None:
+        desired_name = local_tag.get("name") or missing_tag.get("name") or ""
+        desired_sort_name = local_tag.get("sort_name") or ""
+        desired_aliases = list(local_tag.get("aliases") or [])
+        desired_description = local_tag.get("description") or ""
+        desired_stash_ids = _merge_stash_ids(
+            local_tag.get("stash_ids"), missing_tag.get("stash_ids")
+        )
+
+        current_name = missing_tag.get("name") or ""
+        current_sort_name = missing_tag.get("sort_name") or ""
+        current_aliases = list(missing_tag.get("aliases") or [])
+        current_description = missing_tag.get("description") or ""
+        current_stash_pairs = {
+            (e["endpoint"], e["stash_id"])
+            for e in _merge_stash_ids(missing_tag.get("stash_ids"))
+        }
+        desired_stash_pairs = {(e["endpoint"], e["stash_id"]) for e in desired_stash_ids}
+        current_parent_strs = sorted(
+            str(parent["id"])
+            for parent in (missing_tag.get("parents") or [])
+            if isinstance(parent, dict) and parent.get("id") is not None
+        )
+        desired_parent_strs = sorted(str(pid) for pid in resolved_parent_ids)
+
+        if not any(
+            [
+                desired_name != current_name,
+                desired_sort_name != current_sort_name,
+                desired_aliases != current_aliases,
+                desired_description != current_description,
+                desired_stash_pairs != current_stash_pairs,
+                desired_parent_strs != current_parent_strs,
+            ]
+        ):
+            return None
+
+        return {
+            "id": missing_tag["id"],
+            "name": desired_name,
+            "sort_name": desired_sort_name,
+            "aliases": desired_aliases,
+            "description": desired_description,
+            "stash_ids": desired_stash_ids,
+            "parent_ids": resolved_parent_ids,
+        }
+
+    def _sync_single_local_tag(
+        self,
+        local_tag: dict[str, Any],
+        missing_tag: dict[str, Any],
+        local_by_id: dict[str, dict[str, Any]] | None = None,
+        missing_by_stash_id: dict[str, dict[str, Any]] | None = None,
+        missing_by_name: dict[str, list[dict[str, Any]]] | None = None,
+        resolved_local_ids: dict[str, Any] | None = None,
+    ) -> bool:
+        visiting = {str(local_tag["id"])} if local_tag.get("id") is not None else set()
+        resolved_parent_ids: list[Any] = []
+        seen_parent_strs: set[str] = set()
+        for local_parent in local_tag.get("parents") or []:
+            if not isinstance(local_parent, dict) or local_parent.get("id") is None:
+                continue
+            parent_missing_id = self._ensure_local_tag_in_missing_stash(
+                local_parent["id"],
+                visiting=visiting,
+                local_by_id=local_by_id,
+                missing_by_stash_id=missing_by_stash_id,
+                missing_by_name=missing_by_name,
+                resolved_local_ids=resolved_local_ids,
+            )
+            if parent_missing_id is not None and str(parent_missing_id) not in seen_parent_strs:
+                seen_parent_strs.add(str(parent_missing_id))
+                resolved_parent_ids.append(parent_missing_id)
+
+        payload = self._build_tag_update_payload(
+            local_tag, missing_tag, resolved_parent_ids
+        )
+        if payload is None:
+            return False
+
+        try:
+            self.missing_stash_client.update_tag(payload)
+        except Exception as exc:
+            self.logger.warning(
+                f"Failed to update missing tag '{missing_tag.get('name')}' (ID: {missing_tag.get('id')}): {exc}"
+            )
+            return False
+
+        missing_tag["name"] = payload["name"]
+        missing_tag["sort_name"] = payload["sort_name"]
+        missing_tag["aliases"] = payload["aliases"]
+        missing_tag["description"] = payload["description"]
+        missing_tag["stash_ids"] = payload["stash_ids"]
+        missing_tag["parents"] = [{"id": pid} for pid in resolved_parent_ids]
+        self.logger.debug(
+            f"Updated missing tag '{payload['name']}' (ID: {missing_tag['id']}) from local Stash."
+        )
+        return True
+
+    def _drain_newly_created_tags(self) -> list[dict[str, Any]]:
+        pop_fn = getattr(self.missing_stash_client, "pop_newly_created_tags", None)
+        if not callable(pop_fn):
+            return []
+        raw = pop_fn()
+        return [t for t in raw if isinstance(t, dict)] if isinstance(raw, list) else []
+
+    def _sync_tags_from_local(
+        self, progress_range: tuple[float, float] | None = None
+    ) -> int:
+        endpoint = self.config.get("stashboxEndpoint")
+        watermark_key = getattr(self.missing_stash_client, "address", "default")
+        if self._cache is not None and endpoint:
+            hit, watermark = self._cache.get_metadata(
+                endpoint,
+                "local_tag_sync_watermark",
+                watermark_key,
+                ttl_seconds=None,
+            )
+            if hit and isinstance(watermark, str) and watermark:
+                return self._sync_tags_from_local_incremental(
+                    endpoint, watermark_key, watermark, progress_range=progress_range
+                )
+
+        initial_watermark: str | None = None
+        if self._cache is not None and endpoint:
+            try:
+                latest = self.local_stash_client.find_tags_updated_paginated(1, 1)
+                if isinstance(latest, list) and latest and isinstance(latest[0], dict):
+                    initial_watermark = latest[0].get("updated_at")
+            except Exception as exc:
+                self.logger.debug(
+                    f"Could not peek initial local tag sync watermark ({exc}); skipping watermark save."
+                )
+
+        self._drain_newly_created_tags()
+        updated_count = self._sync_tags_from_local_backfill(progress_range=progress_range)
+        if self._cache is not None and endpoint and initial_watermark:
+            self._cache.set_metadata(
+                endpoint,
+                "local_tag_sync_watermark",
+                watermark_key,
+                initial_watermark,
+                time.time(),
+            )
+            self.logger.debug(f"Saved initial local tag sync watermark: {initial_watermark}")
+        return updated_count
+
+    def _sync_tags_from_local_backfill(
+        self, progress_range: tuple[float, float] | None = None
+    ) -> int:
+        raw_missing = self.missing_stash_client.find_all_tags_for_sync()
+        missing_tags = (
+            [t for t in raw_missing if isinstance(t, dict)]
+            if isinstance(raw_missing, list)
+            else []
+        )
+        if not missing_tags:
+            self._report_progress(1.0, progress_range)
+            return 0
+
+        self.logger.info(
+            f"Backfilling metadata & hierarchies across {len(missing_tags)} missing Stash tag(s)..."
+        )
+        local_tags: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            batch = self.local_stash_client.find_tags_updated_paginated(
+                page, LOCAL_SCENES_PER_PAGE
+            )
+            if not isinstance(batch, list) or not batch:
+                break
+            local_tags.extend(t for t in batch if isinstance(t, dict))
+            if len(batch) < LOCAL_SCENES_PER_PAGE:
+                break
+            page += 1
+
+        if not local_tags:
+            self._report_progress(1.0, progress_range)
+            return 0
+
+        local_by_id: dict[str, dict[str, Any]] = {}
+        local_by_stash_id: dict[str, dict[str, Any]] = {}
+        local_by_name: dict[str, list[dict[str, Any]]] = {}
+        for tag in local_tags:
+            if tag.get("id") is not None:
+                local_by_id[str(tag["id"])] = tag
+            sid = self._get_stash_id(tag)
+            if sid and sid not in local_by_stash_id:
+                local_by_stash_id[sid] = tag
+            if isinstance(tag.get("name"), str) and tag["name"]:
+                local_by_name.setdefault(tag["name"].casefold(), []).append(tag)
+
+        missing_by_stash_id: dict[str, dict[str, Any]] = {}
+        missing_by_name: dict[str, list[dict[str, Any]]] = {}
+        resolved_local_ids: dict[str, Any] = {}
+        for missing_tag in missing_tags:
+            sid = self._get_stash_id(missing_tag)
+            if sid and sid not in missing_by_stash_id:
+                missing_by_stash_id[sid] = missing_tag
+            if isinstance(missing_tag.get("name"), str) and missing_tag["name"]:
+                missing_by_name.setdefault(
+                    missing_tag["name"].casefold(), []
+                ).append(missing_tag)
+
+        updated_count = 0
+        total = len(missing_tags)
+        progress_step = max(1, total // 25)
+        last_log = self._clock()
+        for idx, missing_tag in enumerate(missing_tags, start=1):
+            missing_sid = self._get_stash_id(missing_tag)
+            local_match = local_by_stash_id.get(missing_sid) if missing_sid else None
+            if local_match is None and isinstance(missing_tag.get("name"), str):
+                for candidate in local_by_name.get(missing_tag["name"].casefold(), []):
+                    if not self._missing_item_conflicts_with_local(
+                        missing_tag, self._get_stash_id(candidate)
+                    ):
+                        local_match = candidate
+                        break
+            if local_match is not None:
+                if local_match.get("id") is not None and missing_tag.get("id") is not None:
+                    resolved_local_ids.setdefault(
+                        str(local_match["id"]), missing_tag["id"]
+                    )
+                if self._sync_single_local_tag(
+                    local_match,
+                    missing_tag,
+                    local_by_id=local_by_id,
+                    missing_by_stash_id=missing_by_stash_id,
+                    missing_by_name=missing_by_name,
+                    resolved_local_ids=resolved_local_ids,
+                ):
+                    updated_count += 1
+            if idx % progress_step == 0 or idx == total:
+                self._report_progress(idx / total, progress_range)
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Tag backfill sync: {idx}/{total} checked ({updated_count} updated)...",
+            )
+
+        self._report_progress(1.0, progress_range)
+        self.logger.info(
+            f"Tag backfill sync complete: checked {total} tag(s) ({updated_count} updated)."
+        )
+        return updated_count
+
+    def _sync_tags_from_local_incremental(
+        self,
+        endpoint: str,
+        watermark_key: str,
+        watermark: str,
+        progress_range: tuple[float, float] | None = None,
+    ) -> int:
+        watermark_dt = parse_iso_timestamp(watermark)
+        changed_tags: list[dict[str, Any]] = []
+        newest_updated_at: str | None = None
+        page = 1
+        reached_watermark = False
+
+        while True:
+            batch = self.local_stash_client.find_tags_updated_paginated(
+                page, LOCAL_SCENES_PER_PAGE
+            )
+            if not isinstance(batch, list) or not batch:
+                break
+            if page == 1 and isinstance(batch[0], dict):
+                newest_updated_at = batch[0].get("updated_at")
+
+            for tag in batch:
+                if not isinstance(tag, dict):
+                    continue
+                tag_updated = tag.get("updated_at")
+                if tag_updated and parse_iso_timestamp(tag_updated) < watermark_dt:
+                    reached_watermark = True
+                    break
+                changed_tags.append(tag)
+
+            if reached_watermark or len(batch) < LOCAL_SCENES_PER_PAGE:
+                break
+            page += 1
+
+        candidates_by_id: dict[str, dict[str, Any]] = {}
+        candidate_list: list[dict[str, Any]] = []
+
+        def _add_candidate(tag_obj: dict[str, Any]) -> None:
+            tid_key = str(tag_obj["id"]) if tag_obj.get("id") is not None else None
+            if tid_key is not None:
+                if tid_key not in candidates_by_id:
+                    candidates_by_id[tid_key] = tag_obj
+                    candidate_list.append(tag_obj)
+            else:
+                candidate_list.append(tag_obj)
+
+        for tag in changed_tags:
+            _add_candidate(tag)
+            if tag.get("children") and tag.get("id") is not None:
+                children = self.local_stash_client.find_child_tags(
+                    tag["id"], fragment=LOCAL_TAG_SYNC_FRAGMENT
+                )
+                if isinstance(children, list):
+                    for child in children:
+                        if isinstance(child, dict):
+                            _add_candidate(child)
+
+        for created_tag in self._drain_newly_created_tags():
+            local_match: dict[str, Any] | None = None
+            sid = self._get_stash_id(created_tag)
+            if sid and endpoint:
+                fetched = self.local_stash_client.find_tag_by_stash_id(endpoint, sid)
+                if isinstance(fetched, dict):
+                    local_match = fetched
+            if local_match is None and isinstance(created_tag.get("name"), str) and created_tag["name"]:
+                fetched_by_name = self.local_stash_client.find_tag_for_sync(
+                    created_tag["name"]
+                )
+                if isinstance(fetched_by_name, dict) and not self._missing_item_conflicts_with_local(
+                    created_tag, self._get_stash_id(fetched_by_name)
+                ):
+                    local_match = fetched_by_name
+            if local_match is not None:
+                _add_candidate(local_match)
+
+        total = len(candidate_list)
+        if not total:
+            self.logger.info(
+                f"Incremental tag sync complete: no local tags updated since {watermark} (0 updated)."
+            )
+            self._report_progress(1.0, progress_range)
+            return 0
+
+        updated_count = 0
+        resolved_local_ids: dict[str, Any] = {}
+        progress_step = max(1, total // 25)
+        for idx, local_tag in enumerate(candidate_list, start=1):
+            missing_tag = self._find_missing_tag_match(local_tag)
+            if missing_tag is not None:
+                if local_tag.get("id") is not None and missing_tag.get("id") is not None:
+                    resolved_local_ids.setdefault(
+                        str(local_tag["id"]), missing_tag["id"]
+                    )
+                if self._sync_single_local_tag(
+                    local_tag,
+                    missing_tag,
+                    local_by_id=candidates_by_id,
+                    resolved_local_ids=resolved_local_ids,
+                ):
+                    updated_count += 1
+            if idx % progress_step == 0 or idx == total:
+                self._report_progress(idx / total, progress_range)
+
+        if (
+            self._cache is not None
+            and newest_updated_at
+            and parse_iso_timestamp(newest_updated_at) > watermark_dt
+        ):
+            self._cache.set_metadata(
+                endpoint,
+                "local_tag_sync_watermark",
+                watermark_key,
+                newest_updated_at,
+                time.time(),
+            )
+            self.logger.debug(
+                f"Advanced local tag sync watermark to {newest_updated_at}."
+            )
+
+        self._report_progress(1.0, progress_range)
+        self.logger.info(
+            f"Incremental tag sync complete: checked {total} local tag(s) since {watermark} ({updated_count} updated)."
+        )
+        return updated_count
+
     def find_selected_local_studios(self):
         tag_ids = self._resolve_tag_ids()
         if not tag_ids:
@@ -1789,7 +2961,10 @@ class StashCompleter:
                 existing_missing_scenes=existing_missing_scenes,
                 prune_orphans=prune_orphans,
                 cleared_orphan_candidates=cleared_orphan_candidates,
-                progress_range=self._subrange(progress_range, 0.85, 0.95),
+                progress_range=self._subrange(progress_range, 0.85, 0.91),
+            )
+            self._sync_studios_from_local(
+                progress_range=self._subrange(progress_range, 0.91, 0.96)
             )
             if run_cleanup:
                 self._cleanup_duplicate_missing_scenes()
@@ -1800,32 +2975,68 @@ class StashCompleter:
         all_studio_stash_ids = []
         seen_studio_ids: set[str] = set()
         studio_entries_by_id: dict[str, list[tuple[str, list[str]]]] = {}
-        for studio in selected_studios:
-            studio_stash_id = self._get_stash_id(studio)
-            if not studio_stash_id:
-                self.logger.warning(
-                    f"Studio {studio['name']} does not have a Stashbox ID for endpoint {endpoint}. Skipping..."
-                )
-                continue
+        for root_studio in selected_studios:
+            triggers = self._matching_configured_tags(root_studio)
+            root_studio_stash_id = self._get_stash_id(root_studio)
+            root_found_stash_id = False
+            visited_local_ids: set[str] = set()
+            queue: deque[tuple[dict[str, Any], str | None]] = deque([(root_studio, None)])
 
-            triggers = self._matching_configured_tags(studio)
-            studio_entries_by_id.setdefault(studio_stash_id, []).append(
-                (studio["name"], triggers)
-            )
-            if studio_stash_id not in seen_studio_ids:
-                seen_studio_ids.add(studio_stash_id)
-                all_studio_stash_ids.append(studio_stash_id)
-            self.logger.info(f"Studio {studio['name']}: Collecting sub-studios...")
-            children = self.stashbox_client.find_studio_children(studio_stash_id)
-            for child in children:
-                child_id = child["id"]
-                if child_id not in seen_studio_ids:
-                    seen_studio_ids.add(child_id)
-                    all_studio_stash_ids.append(child_id)
-                studio_entries_by_id.setdefault(child_id, []).append(
-                    (f"{child['name']} (via {studio['name']})", triggers)
+            while queue:
+                studio, via_name = queue.popleft()
+                local_id = studio.get("id")
+                if local_id is not None:
+                    local_id_str = str(local_id)
+                    if local_id_str in visited_local_ids:
+                        continue
+                    visited_local_ids.add(local_id_str)
+
+                studio_stash_id = self._get_stash_id(studio)
+                if studio_stash_id:
+                    root_found_stash_id = True
+                    entry_name = (
+                        studio["name"]
+                        if via_name is None
+                        else f"{studio['name']} (via {via_name})"
+                    )
+                    studio_entries_by_id.setdefault(studio_stash_id, []).append(
+                        (entry_name, triggers)
+                    )
+                    if studio_stash_id not in seen_studio_ids:
+                        seen_studio_ids.add(studio_stash_id)
+                        all_studio_stash_ids.append(studio_stash_id)
+                        parent_label = via_name or studio["name"]
+                        self.logger.info(f"Studio {studio['name']}: Collecting sub-studios...")
+                        children = self.stashbox_client.find_studio_children(studio_stash_id)
+                        for child in children:
+                            child_id = child["id"]
+                            if child_id not in seen_studio_ids:
+                                seen_studio_ids.add(child_id)
+                                all_studio_stash_ids.append(child_id)
+                            studio_entries_by_id.setdefault(child_id, []).append(
+                                (f"{child['name']} (via {parent_label})", triggers)
+                            )
+                            self.logger.debug(f"  Sub-studio: {child['name']} ({child_id})")
+
+                if studio.get("child_studios") and local_id is not None:
+                    local_children = self.local_stash_client.find_child_studios(local_id)
+                    if isinstance(local_children, list):
+                        next_via = via_name or root_studio["name"]
+                        for local_child in local_children:
+                            if not isinstance(local_child, dict):
+                                continue
+                            child_local_id = local_child.get("id")
+                            if child_local_id is None or str(child_local_id) not in visited_local_ids:
+                                queue.append((local_child, next_via))
+
+            if not root_studio_stash_id and not root_found_stash_id:
+                self.logger.warning(
+                    f"Studio {root_studio['name']} does not have a Stashbox ID for endpoint {endpoint}. Skipping..."
                 )
-                self.logger.debug(f"  Sub-studio: {child['name']} ({child_id})")
+            elif not root_studio_stash_id and root_found_stash_id:
+                self.logger.info(
+                    f"Studio {root_studio['name']} has no Stashbox ID; collected local sub-studio(s) with Stashbox IDs."
+                )
 
         if not all_studio_stash_ids:
             self.logger.info("No studios with valid Stashbox IDs found.")
@@ -1835,7 +3046,10 @@ class StashCompleter:
                 existing_missing_scenes=existing_missing_scenes,
                 prune_orphans=prune_orphans,
                 cleared_orphan_candidates=cleared_orphan_candidates,
-                progress_range=self._subrange(progress_range, 0.85, 0.95),
+                progress_range=self._subrange(progress_range, 0.85, 0.91),
+            )
+            self._sync_studios_from_local(
+                progress_range=self._subrange(progress_range, 0.91, 0.96)
             )
             if run_cleanup:
                 self._cleanup_duplicate_missing_scenes()
@@ -1897,7 +3111,10 @@ class StashCompleter:
             existing_missing_scenes=existing_missing_scenes,
             prune_orphans=prune_orphans,
             cleared_orphan_candidates=cleared_orphan_candidates,
-            progress_range=self._subrange(progress_range, 0.85, 0.95),
+            progress_range=self._subrange(progress_range, 0.85, 0.91),
+        )
+        self._sync_studios_from_local(
+            progress_range=self._subrange(progress_range, 0.91, 0.96)
         )
         if run_cleanup:
             self._cleanup_duplicate_missing_scenes()
@@ -1923,7 +3140,10 @@ class StashCompleter:
                 existing_missing_scenes=existing_missing_scenes,
                 prune_orphans=prune_orphans,
                 cleared_orphan_candidates=cleared_orphan_candidates,
-                progress_range=self._subrange(progress_range, 0.85, 0.95),
+                progress_range=self._subrange(progress_range, 0.85, 0.91),
+            )
+            self._sync_tags_from_local(
+                progress_range=self._subrange(progress_range, 0.91, 0.96)
             )
             if run_cleanup:
                 self._cleanup_duplicate_missing_scenes()
@@ -1934,31 +3154,79 @@ class StashCompleter:
         seen_tag_ids: set[str] = set()
         tag_entries_by_stash_id: dict[str, list[tuple[str, list[str]]]] = {}
         for parent_tag_id, parent_tag_name in resolved_parent_tags:
-            child_tags = self.local_stash_client.find_child_tags(parent_tag_id)
-            if not child_tags:
+            direct_children = self.local_stash_client.find_child_tags(parent_tag_id)
+            if not direct_children:
                 self.logger.info(f"No child tags found for tag ID {parent_tag_id}.")
                 continue
 
-            for child_tag in child_tags:
-                tag_name = child_tag["name"]
-                stashbox_tag_id = self._get_stash_id(child_tag)
+            visited_local_ids: set[str] = {str(parent_tag_id)}
+            queue: deque[tuple[dict[str, Any], str | None, bool, bool]] = deque(
+                (child, None, True, False)
+                for child in direct_children
+                if isinstance(child, dict)
+            )
+            while queue:
+                tag, via_name, is_direct_child, parent_had_stash_id = queue.popleft()
+                tag_id = tag.get("id")
+                if tag_id is not None:
+                    tag_id_str = str(tag_id)
+                    if tag_id_str in visited_local_ids:
+                        continue
+                    visited_local_ids.add(tag_id_str)
+
+                tag_name = tag["name"]
+                has_local_children = bool(tag.get("children")) or (tag.get("child_count") or 0) > 0
+                stashbox_tag_id = self._get_stash_id(tag)
+                entry_name = (
+                    tag_name if via_name is None else f"{tag_name} (via {via_name})"
+                )
                 if stashbox_tag_id:
                     self.logger.debug(
                         f"Tag '{tag_name}': Using local stash_id {stashbox_tag_id}."
                     )
+                    tag_entries_by_stash_id.setdefault(stashbox_tag_id, []).append(
+                        (entry_name, [parent_tag_name])
+                    )
+                    if stashbox_tag_id not in seen_tag_ids:
+                        seen_tag_ids.add(stashbox_tag_id)
+                        resolved_tags.append((stashbox_tag_id, tag_name))
+                    if has_local_children and tag_id is not None:
+                        next_children = self.local_stash_client.find_child_tags(tag_id)
+                        if isinstance(next_children, list):
+                            next_via = via_name or tag_name
+                            for sub in next_children:
+                                if isinstance(sub, dict):
+                                    queue.append((sub, next_via, False, True))
+                elif has_local_children and tag_id is not None:
+                    self.logger.debug(
+                        f"Tag '{tag_name}' has no local stash_id; descending into child tag(s)..."
+                    )
+                    next_children = self.local_stash_client.find_child_tags(tag_id)
+                    if isinstance(next_children, list):
+                        next_via = via_name or tag_name
+                        for sub in next_children:
+                            if isinstance(sub, dict):
+                                queue.append((sub, next_via, False, False))
                 else:
+                    if parent_had_stash_id:
+                        self.logger.debug(
+                            f"Tag '{tag_name}' has no stashbox ID under tracked parent '{via_name}'; skipping StashDB lookup."
+                        )
+                        continue
                     self.logger.info(f"Tag '{tag_name}': Looking up on stashbox...")
                     stashbox_tag_id = self.stashbox_client.find_tag_id(tag_name)
                     if not stashbox_tag_id:
-                        self.logger.warning(f"Tag '{tag_name}' not found on stashbox. Skipping...")
+                        if is_direct_child:
+                            self.logger.warning(f"Tag '{tag_name}' not found on stashbox. Skipping...")
+                        else:
+                            self.logger.debug(f"Tag '{tag_name}' not found on stashbox. Skipping...")
                         continue
-
-                tag_entries_by_stash_id.setdefault(stashbox_tag_id, []).append(
-                    (tag_name, [parent_tag_name])
-                )
-                if stashbox_tag_id not in seen_tag_ids:
-                    seen_tag_ids.add(stashbox_tag_id)
-                    resolved_tags.append((stashbox_tag_id, tag_name))
+                    tag_entries_by_stash_id.setdefault(stashbox_tag_id, []).append(
+                        (entry_name, [parent_tag_name])
+                    )
+                    if stashbox_tag_id not in seen_tag_ids:
+                        seen_tag_ids.add(stashbox_tag_id)
+                        resolved_tags.append((stashbox_tag_id, tag_name))
 
         if not resolved_tags:
             self.logger.info("No tags with valid Stashbox IDs found.")
@@ -1968,7 +3236,10 @@ class StashCompleter:
                 existing_missing_scenes=existing_missing_scenes,
                 prune_orphans=prune_orphans,
                 cleared_orphan_candidates=cleared_orphan_candidates,
-                progress_range=self._subrange(progress_range, 0.85, 0.95),
+                progress_range=self._subrange(progress_range, 0.85, 0.91),
+            )
+            self._sync_tags_from_local(
+                progress_range=self._subrange(progress_range, 0.91, 0.96)
             )
             if run_cleanup:
                 self._cleanup_duplicate_missing_scenes()
@@ -2033,7 +3304,10 @@ class StashCompleter:
             existing_missing_scenes=existing_missing_scenes,
             prune_orphans=prune_orphans,
             cleared_orphan_candidates=cleared_orphan_candidates,
-            progress_range=self._subrange(progress_range, 0.85, 0.95),
+            progress_range=self._subrange(progress_range, 0.85, 0.91),
+        )
+        self._sync_tags_from_local(
+            progress_range=self._subrange(progress_range, 0.91, 0.96)
         )
         if run_cleanup:
             self._cleanup_duplicate_missing_scenes()

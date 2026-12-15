@@ -3,6 +3,8 @@ from typing import Any
 from stashapi.stashapp import StashInterface
 
 from graphql_queries import (
+    MISSING_STUDIO_SYNC_FRAGMENT,
+    MISSING_TAG_SYNC_FRAGMENT,
     PERFORMER_SYNC_FRAGMENT,
     SCENE_FRAGMENT,
     SCENE_LOOKUP_FRAGMENT,
@@ -45,6 +47,27 @@ class MissingStashClient:
         self.logger = logger
         self._tag_cache: dict[str, Tag] = {}
         self._tag_cache_by_stash_id: dict[tuple[str, str], Tag] = {}
+        self._newly_created_tags: list[Tag] = []
+
+    def pop_newly_created_tags(self) -> list[Tag]:
+        created = list(self._newly_created_tags)
+        self._newly_created_tags.clear()
+        return created
+
+    def _cache_tag(
+        self,
+        tag: Tag | None,
+        extra_name_key: str | None = None,
+        stash_ids: list[dict[str, str]] | None = None,
+    ) -> None:
+        if not isinstance(tag, dict):
+            return
+        if extra_name_key:
+            self._tag_cache[extra_name_key.casefold()] = tag
+        if tag.get("name"):
+            self._tag_cache[tag["name"].casefold()] = tag
+        for entry in _normalize_stash_ids(stash_ids if stash_ids is not None else tag.get("stash_ids")):
+            self._tag_cache_by_stash_id[(entry["endpoint"], entry["stash_id"])] = tag
 
     def get_configuration(self) -> dict[str, Any]:
         return self.missing_stash.get_configuration()
@@ -93,6 +116,7 @@ class MissingStashClient:
             # Use create=False first to avoid stashapi's info-level logging on creation
             tag = self.missing_stash.find_tag({"name": tag_name}, create=False)
 
+        created_new = False
         if not tag:
             self.logger.debug(f"Could not find tag with name='{tag_name}', creating")
             if normalized_stash_ids:
@@ -107,13 +131,12 @@ class MissingStashClient:
                     tag = self.missing_stash.create_tag({"name": tag_name})
             else:
                 tag = self.missing_stash.create_tag({"name": tag_name})
+            created_new = bool(tag)
 
         if tag:
-            self._tag_cache[cache_key] = tag
-            if tag.get("name"):
-                self._tag_cache[tag["name"].casefold()] = tag
-            for entry in normalized_stash_ids:
-                self._tag_cache_by_stash_id[(entry["endpoint"], entry["stash_id"])] = tag
+            self._cache_tag(tag, extra_name_key=tag_name, stash_ids=normalized_stash_ids)
+            if created_new:
+                self._newly_created_tags.append(tag)
         return tag
 
     def create_scene(self, scene_data: dict[str, Any]) -> Scene | None:
@@ -127,11 +150,80 @@ class MissingStashClient:
         if scene:
             self.missing_stash.destroy_scene(scene_id)
 
-    def find_studios(self, studio_filter: dict[str, Any]) -> list[Studio]:
-        return self.missing_stash.find_studios(studio_filter)
+    def find_studios(
+        self, studio_filter: dict[str, Any], fragment: str | None = None
+    ) -> list[Studio]:
+        if fragment is None:
+            return self.missing_stash.find_studios(studio_filter)
+        return self.missing_stash.find_studios(studio_filter, fragment=fragment)
+
+    def find_all_studios_for_sync(self) -> list[Studio]:
+        return self.missing_stash.find_studios(fragment=MISSING_STUDIO_SYNC_FRAGMENT)
 
     def create_studio(self, studio_data: dict[str, Any]) -> Studio | None:
         return self.missing_stash.create_studio(studio_data)
+
+    def update_studio(self, studio_data: dict[str, Any]) -> Studio | None:
+        return self.missing_stash.update_studio(studio_data)
+
+    def find_all_tags_for_sync(self) -> list[Tag]:
+        return self.missing_stash.find_tags(fragment=MISSING_TAG_SYNC_FRAGMENT)
+
+    def find_tags_by_stash_id(
+        self,
+        endpoint: str,
+        stash_id: str,
+        fragment: str = MISSING_TAG_SYNC_FRAGMENT,
+    ) -> list[Tag]:
+        try:
+            return self.missing_stash.find_tags(
+                {
+                    "stash_id_endpoint": {
+                        "endpoint": endpoint,
+                        "stash_id": stash_id,
+                        "modifier": "EQUALS",
+                    }
+                },
+                fragment=fragment,
+            )
+        except Exception as exc:
+            self.logger.debug(f"Missing tag stash_id_endpoint lookup failed ({exc}).")
+            return []
+
+    def find_tag_by_name_for_sync(self, tag_name: str) -> Tag | None:
+        return self.missing_stash.find_tag(
+            {"name": tag_name}, create=False, fragment=MISSING_TAG_SYNC_FRAGMENT
+        )
+
+    def create_tag(self, tag_data: dict[str, Any]) -> Tag | None:
+        tag_name = tag_data.get("name", "tag")
+        try:
+            tag = self.missing_stash.create_tag(tag_data)
+        except Exception as exc:
+            if "stash_ids" not in tag_data:
+                raise
+            self.logger.warning(
+                f"Creating tag '{tag_name}' with stash_ids failed ({exc}); retrying without stash_ids."
+            )
+            fallback_data = {k: v for k, v in tag_data.items() if k != "stash_ids"}
+            tag = self.missing_stash.create_tag(fallback_data)
+        self._cache_tag(tag)
+        return tag
+
+    def update_tag(self, tag_data: dict[str, Any]) -> Tag | None:
+        tag_label = tag_data.get("name") or tag_data.get("id")
+        try:
+            tag = self.missing_stash.update_tag(tag_data)
+        except Exception as exc:
+            if "stash_ids" not in tag_data:
+                raise
+            self.logger.warning(
+                f"Updating tag '{tag_label}' with stash_ids failed ({exc}); retrying without stash_ids."
+            )
+            fallback_data = {k: v for k, v in tag_data.items() if k != "stash_ids"}
+            tag = self.missing_stash.update_tag(fallback_data)
+        self._cache_tag(tag)
+        return tag
 
     def create_performer(self, performer_data: dict[str, Any]) -> Performer | None:
         return self.missing_stash.create_performer(performer_data)

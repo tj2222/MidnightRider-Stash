@@ -18,8 +18,8 @@ You can find the original plugin here: https://github.com/Serechops/Serechops-St
 
 ## Features
 
-- **Performers, Studios, and Tags modes**: Complete missing scenes for tagged performers, tagged studios (including sub-studios from StashDB/TPDB), and child tags under configured selection tags.
-- **Primary-first metadata copying**: Copies rich performer and studio metadata/portraits from your primary Stash before falling back to remote stashbox data, and links co-stars on created scenes across all modes.
+- **Performers, Studios, and Tags modes**: Complete missing scenes for tagged performers, tagged studios (descending recursively into both local sub-studio hierarchies and StashDB/TPDB sub-studios), and child tags (recursively descending into un-stash-id'd local tag groups) under configured selection tags.
+- **Primary-first metadata & hierarchy syncing**: Copies rich performer, studio, and tag metadata/portraits/hierarchies from your primary Stash before falling back to remote stashbox data, links co-stars on created scenes across all modes, and keeps existing missing-Stash studios and tags in sync via one-time backfill (initial run or after clearing cache) plus incremental `updated_at` watermark updates.
 - **Scene exclusion filtering**: Exclude scenes matching configured tags (e.g., `Compilation`, `Virtual Reality`).
 - **Scene provenance tracking**: Optionally annotate why each missing scene exists using `cts_performer`, `cts_studio`, and `cts_tag` tags, per-source custom fields, and a prepended description header (`enableSceneProvenance`, enabled by default). Scenes whose last remaining `cts_*` provenance is cleared are automatically pruned from missing Stash.
 - **Automatic & incremental cleanup**: Removes missing scenes once you add or match them in your main Stash — incrementally at the end of runs, on-demand via **Remove Newly-Added Scenes**, or immediately via optional scene hooks.

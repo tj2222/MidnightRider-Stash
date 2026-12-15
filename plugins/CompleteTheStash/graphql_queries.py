@@ -36,6 +36,114 @@ tags {
 custom_fields
 """
 
+# Studio hierarchy and sync fragments
+LOCAL_STUDIO_HIERARCHY_FRAGMENT = """
+id
+name
+stash_ids {
+    stash_id
+    endpoint
+}
+tags {
+    id
+    name
+}
+child_studios {
+    id
+}
+"""
+
+LOCAL_STUDIO_SYNC_FRAGMENT = """
+id
+name
+urls
+aliases
+details
+image_path
+updated_at
+stash_ids {
+    stash_id
+    endpoint
+}
+tags {
+    id
+    name
+    stash_ids {
+        stash_id
+        endpoint
+    }
+}
+parent_studio {
+    id
+    name
+}
+child_studios {
+    id
+    name
+}
+"""
+
+MISSING_STUDIO_SYNC_FRAGMENT = """
+id
+name
+urls
+aliases
+details
+image_path
+updated_at
+stash_ids {
+    stash_id
+    endpoint
+}
+tags {
+    id
+    name
+}
+parent_studio {
+    id
+    name
+}
+"""
+
+# Tag sync fragments
+LOCAL_TAG_SYNC_FRAGMENT = """
+id
+name
+sort_name
+aliases
+description
+updated_at
+stash_ids {
+    stash_id
+    endpoint
+}
+parents {
+    id
+    name
+}
+children {
+    id
+    name
+}
+"""
+
+MISSING_TAG_SYNC_FRAGMENT = """
+id
+name
+sort_name
+aliases
+description
+updated_at
+stash_ids {
+    stash_id
+    endpoint
+}
+parents {
+    id
+    name
+}
+"""
+
 # StashDB Queries
 FIND_PERFORMER_QUERY = """
 query FindPerformer($id: ID!) {

@@ -6,8 +6,21 @@ import requests
 from stashapi.stashapp import StashInterface
 
 from constants import DEFAULT_IMAGE_FORMAT, LOCAL_STUDIOS_PER_PAGE, REQUEST_TIMEOUT_SECONDS
-from graphql_queries import SCENE_FRAGMENT, SCENE_UPDATED_FRAGMENT
+from graphql_queries import (
+    LOCAL_STUDIO_HIERARCHY_FRAGMENT,
+    LOCAL_STUDIO_SYNC_FRAGMENT,
+    LOCAL_TAG_SYNC_FRAGMENT,
+    SCENE_FRAGMENT,
+    SCENE_UPDATED_FRAGMENT,
+)
 from stash_types import Performer, Scene, ServerConnection, Studio, Tag
+
+
+def _coerce_numeric_id(entity_id: int | str) -> int | str:
+    """Convert numeric string IDs to int so stashapi queries by ID instead of name."""
+    if isinstance(entity_id, str) and entity_id.isdigit():
+        return int(entity_id)
+    return entity_id
 
 
 class LocalStashClient:
@@ -87,6 +100,43 @@ class LocalStashClient:
 
     def find_tag(self, tag_name: str) -> Tag | None:
         return self.local_stash.find_tag({"name": tag_name})
+
+    def find_tag_by_id(self, tag_id: int | str) -> Tag | None:
+        return self.local_stash.find_tag(
+            _coerce_numeric_id(tag_id), False, LOCAL_TAG_SYNC_FRAGMENT
+        )
+
+    def find_tag_by_stash_id(self, endpoint: str, stash_id: str) -> Tag | None:
+        try:
+            tags = self.local_stash.find_tags(
+                {
+                    "stash_id_endpoint": {
+                        "endpoint": endpoint,
+                        "stash_id": stash_id,
+                        "modifier": "EQUALS",
+                    }
+                },
+                fragment=LOCAL_TAG_SYNC_FRAGMENT,
+            )
+            return tags[0] if tags else None
+        except Exception as exc:
+            self.logger.debug(f"Local tag stash_id_endpoint lookup failed ({exc}).")
+            return None
+
+    def find_tag_for_sync(self, tag_name: str) -> Tag | None:
+        return self.local_stash.find_tag({"name": tag_name}, False, LOCAL_TAG_SYNC_FRAGMENT)
+
+    def find_tags_updated_paginated(self, page: int, per_page: int) -> list[Tag]:
+        return self.local_stash.find_tags(
+            {},
+            filter={
+                "page": page,
+                "per_page": per_page,
+                "sort": "updated_at",
+                "direction": "DESC",
+            },
+            fragment=LOCAL_TAG_SYNC_FRAGMENT,
+        )
 
     def find_performers(
         self,
@@ -192,9 +242,27 @@ class LocalStashClient:
                     "stash_id": stash_id,
                     "modifier": "EQUALS",
                 }
-            }
+            },
+            fragment=LOCAL_STUDIO_SYNC_FRAGMENT,
         )
         return studios[0] if studios else None
+
+    def find_studio_by_id(self, studio_id: int | str) -> Studio | None:
+        return self.local_stash.find_studio(
+            _coerce_numeric_id(studio_id), False, LOCAL_STUDIO_SYNC_FRAGMENT
+        )
+
+    def find_studios_updated_paginated(self, page: int, per_page: int) -> list[Studio]:
+        return self.local_stash.find_studios(
+            {},
+            filter={
+                "page": page,
+                "per_page": per_page,
+                "sort": "updated_at",
+                "direction": "DESC",
+            },
+            fragment=LOCAL_STUDIO_SYNC_FRAGMENT,
+        )
 
     def find_studios_by_tags(self, tag_ids: list[str]):
         studios = []
@@ -208,7 +276,7 @@ class LocalStashClient:
                     "page": page,
                     "per_page": LOCAL_STUDIOS_PER_PAGE,
                 },
-                fragment="id name stash_ids { stash_id endpoint } tags { id name }",
+                fragment=LOCAL_STUDIO_HIERARCHY_FRAGMENT,
             )
             studios.extend(result)
             self.logger.debug(
@@ -220,17 +288,44 @@ class LocalStashClient:
             page += 1
         return studios
 
-    def find_child_tags(self, parent_tag_id: str):
+    def find_child_studios(
+        self, parent_studio_id: str | int, fragment: str = LOCAL_STUDIO_HIERARCHY_FRAGMENT
+    ) -> list[Studio]:
+        studios: list[Studio] = []
+        page = 1
+        while True:
+            result = self.local_stash.find_studios(
+                {
+                    "parents": {"value": [str(parent_studio_id)], "modifier": "INCLUDES"},
+                },
+                {
+                    "page": page,
+                    "per_page": LOCAL_STUDIOS_PER_PAGE,
+                },
+                fragment=fragment,
+            )
+            studios.extend(result)
+            if len(result) < LOCAL_STUDIOS_PER_PAGE:
+                break
+            page += 1
+        return studios
+
+    def find_child_tags(self, parent_tag_id: str, fragment: str | None = None):
         tag_filter = {
             "parents": {"value": [parent_tag_id], "modifier": "INCLUDES", "depth": 0},
         }
+        if fragment is not None:
+            return self.local_stash.find_tags(tag_filter, fragment=fragment)
         try:
             return self.local_stash.find_tags(
                 tag_filter,
-                fragment="id name stash_ids { stash_id endpoint }",
+                fragment="id name stash_ids { stash_id endpoint } children { id }",
             )
         except Exception as exc:
             self.logger.warning(
                 f"Failed to query child tag stash_ids ({exc}); falling back to id/name only."
             )
-            return self.local_stash.find_tags(tag_filter, fragment="id name")
+            return self.local_stash.find_tags(
+                tag_filter,
+                fragment="id name children { id }",
+            )
