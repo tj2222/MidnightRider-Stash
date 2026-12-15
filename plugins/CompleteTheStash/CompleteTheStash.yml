@@ -60,9 +60,10 @@ settings:
     displayName: TPDB - Missing Stash API key
     description: API key of the Stash app instance where missing scenes from TPDB are created.
     type: STRING
+  # Legacy setting key retained for backwards compatibility; represents selection_tags (performers, studios, and parent tags).
   performerTags:
     displayName: Selection tags (performers, studios, and parent tags)
-    description: "Comma-separated tag names selecting what to complete: performers and studios tagged with any of these tags, plus child tags under any of these tags."
+    description: "Comma-separated tag names selecting what to complete: performers and studios tagged with any of these tags, plus child tags under any of these tags. (Setting key 'performerTags' is a legacy name for selection_tags.)"
     type: STRING
   sceneExcludeTags:
     displayName: Exclude scenes with tags

@@ -3,8 +3,6 @@ from typing import Any
 from stashapi.stashapp import StashInterface
 
 from graphql_queries import (
-    MISSING_PERFORMER_FRAGMENT,
-    PERFORMER_FRAGMENT,
     PERFORMER_SYNC_FRAGMENT,
     SCENE_FRAGMENT,
     SCENE_LOOKUP_FRAGMENT,
@@ -128,10 +126,6 @@ class MissingStashClient:
         scene = self.missing_stash.find_scene(scene_id, fragment="id")
         if scene:
             self.missing_stash.destroy_scene(scene_id)
-
-    def find_performer(self, performer_id: int) -> Performer | None:
-        create = False
-        return self.missing_stash.find_performer(performer_id, create, MISSING_PERFORMER_FRAGMENT)
 
     def find_studios(self, studio_filter: dict[str, Any]) -> list[Studio]:
         return self.missing_stash.find_studios(studio_filter)

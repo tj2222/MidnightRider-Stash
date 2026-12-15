@@ -315,10 +315,6 @@ class TestStashCompleterProvenanceWorkflows(unittest.TestCase):
                 "stash_ids": [{"endpoint": "ep", "stash_id": "p2-sid"}],
             },
         ]
-        local_stash.find_performer.side_effect = [
-            {"id": 1, "name": "Alice", "scenes": [], "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}]},
-            {"id": 2, "name": "Bob", "scenes": [], "stash_ids": [{"endpoint": "ep", "stash_id": "p2-sid"}]},
-        ]
         local_stash.find_scenes_paginated.return_value = []
 
         missing_stash = self._base_missing_mock({"4K": 11, "cts_performer": 901})
@@ -326,10 +322,6 @@ class TestStashCompleterProvenanceWorkflows(unittest.TestCase):
         missing_stash.find_performers_by_stash_ids.return_value = [
             {"id": 10, "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}]},
             {"id": 20, "stash_ids": [{"endpoint": "ep", "stash_id": "p2-sid"}]},
-        ]
-        missing_stash.find_performer.side_effect = [
-            {"id": 10, "scenes": []},
-            {"id": 20, "scenes": []},
         ]
         # Existing scenes:
         # - 500 has ONLY cts_performer (stale) -> should be destroyed

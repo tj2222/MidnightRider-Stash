@@ -127,9 +127,15 @@ class StashCompleter:
     def _get_cts_tag_id(self, tag_name: str) -> int:
         return self._get_missing_tag_id(tag_name)
 
+    def _get_selection_tags(self) -> list[str]:
+        selected = self.config.get("selectionTags")
+        if selected is None:
+            selected = self.config.get("performerTags")
+        return selected or []
+
     def _matching_configured_tags(self, item: dict) -> list[str]:
         configured_by_lower = {
-            tag.lower(): tag for tag in (self.config.get("performerTags") or []) if tag
+            tag.lower(): tag for tag in self._get_selection_tags() if tag
         }
         matched: dict[str, str] = {}
         for tag in item.get("tags") or []:
@@ -358,22 +364,6 @@ class StashCompleter:
             (sid["stash_id"] for sid in item.get("stash_ids", []) if sid.get("endpoint") == endpoint),
             None,
         )
-
-    def compare_scenes(self, local_scenes, existing_missing_scenes, stashbox_scenes):
-        local_scene_ids = {self._get_stash_id(scene) for scene in local_scenes}
-        local_scene_ids.discard(None)
-        self.logger.trace(f"Local scene IDs: {local_scene_ids}")
-        existing_missing_scene_ids = {self._get_stash_id(scene) for scene in existing_missing_scenes}
-        existing_missing_scene_ids.discard(None)
-        self.logger.trace(f"Existing missing scene IDs: {existing_missing_scene_ids}")
-
-        new_missing_scenes = [
-            scene
-            for scene in stashbox_scenes
-            if scene["id"] not in local_scene_ids
-            and scene["id"] not in existing_missing_scene_ids
-        ]
-        return new_missing_scenes
 
     def create_scene(
         self,
@@ -912,6 +902,21 @@ class StashCompleter:
     ):
         self._report_progress(0.0, progress_range)
         selected_local_performers = self.find_selected_local_performers()
+        if not selected_local_performers:
+            self.logger.info("No performers found with configured tags.")
+            self._sync_existing_scene_provenance(
+                "performer",
+                {},
+                existing_missing_scenes=existing_missing_scenes,
+                prune_orphans=prune_orphans,
+                cleared_orphan_candidates=cleared_orphan_candidates,
+                progress_range=self._subrange(progress_range, 0.85, 0.95),
+            )
+            if run_cleanup:
+                self._cleanup_duplicate_missing_scenes()
+            self._report_progress(1.0, progress_range)
+            return
+
         performer_pairs: list[tuple[dict, str]] = []
         endpoint = self.config.get("stashboxEndpoint")
 
@@ -1067,77 +1072,6 @@ class StashCompleter:
         self._report_progress(1.0, progress_range)
         self._log_process_summary("Performers", len(created_ids))
 
-    def process_performer(
-        self,
-        local_performer_id: int,
-        missing_performers_by_stash_id: dict[str, int],
-        stashbox_scenes: list | None = None,
-        provenance_by_scene_id: dict[str, str] | None = None,
-        protected_stash_ids: set[str] | None = None,
-    ):
-        local_performer_details = self.local_stash_client.find_performer(
-            local_performer_id
-        )
-        if not local_performer_details:
-            self.logger.error("Failed to retrieve details for performer.")
-            return
-
-        self.logger.info(f"Performer {local_performer_details['name']}: Processing...")
-
-        performer_stash_id = self._get_stash_id(local_performer_details)
-
-        missing_performer_id = missing_performers_by_stash_id.get(performer_stash_id)
-        missing_performer_details = self.missing_stash_client.find_performer(
-            missing_performer_id
-        )
-
-        local_scenes = local_performer_details["scenes"]
-        existing_missing_scenes = missing_performer_details["scenes"]
-
-        if stashbox_scenes is None:
-            stashbox_scenes = self.stashbox_client.query_scenes(performer_stash_id)
-        filtered_stashbox_scenes = self._filter_scenes_by_tags(stashbox_scenes)
-
-        destroyed_scenes_stash_ids = self._destroy_obsolete_scenes(
-            local_scenes,
-            existing_missing_scenes,
-            filtered_stashbox_scenes,
-            protected_stash_ids=protected_stash_ids,
-        )
-
-        missing_scenes = self.compare_scenes(
-            local_scenes, existing_missing_scenes, filtered_stashbox_scenes
-        )
-
-        if missing_scenes:
-            local_matched_ids = self._find_local_scene_stash_ids(
-                [scene["id"] for scene in missing_scenes]
-            )
-            if local_matched_ids:
-                missing_scenes = [
-                    scene
-                    for scene in missing_scenes
-                    if scene["id"] not in local_matched_ids
-                ]
-
-        if missing_scenes:
-            ensured_performers = self._ensure_performers_for_scenes(
-                missing_scenes,
-                known_missing_performers_by_stash_id=missing_performers_by_stash_id,
-            )
-            missing_performers_by_stash_id.update(ensured_performers)
-
-        created_scenes_stash_ids = self._create_missing_scenes(
-            missing_scenes,
-            missing_performers_by_stash_id,
-            provenance_source="performer",
-            provenance_by_scene_id=provenance_by_scene_id,
-        )
-
-        self._log_performer_summary(
-            local_performer_details["name"], created_scenes_stash_ids, destroyed_scenes_stash_ids
-        )
-
     def _filter_scenes_by_tags(self, stashbox_scenes: list) -> list:
         exclude_tags = self.config.get("sceneExcludeTags")
         if not exclude_tags:
@@ -1159,46 +1093,6 @@ class StashCompleter:
             f"(excluded {len(stashbox_scenes) - len(filtered)} by tags {exclude_tags})."
         )
         return filtered
-
-    def _destroy_obsolete_scenes(
-        self,
-        local_scenes,
-        existing_missing_scenes,
-        filtered_stashbox_scenes,
-        protected_stash_ids: set[str] | None = None,
-    ) -> list[str]:
-        stashbox_scene_ids = {scene["id"] for scene in filtered_stashbox_scenes}
-        local_scene_stash_ids = {self._get_stash_id(scene) for scene in local_scenes}
-        local_scene_stash_ids.discard(None)
-
-        destroyed_ids = []
-        for existing_missing_scene in existing_missing_scenes:
-            stash_id = self._get_stash_id(existing_missing_scene)
-            title = existing_missing_scene["title"]
-            scene_id = existing_missing_scene["id"]
-
-            if stash_id and stash_id in local_scene_stash_ids:
-                self.missing_stash_client.destroy_scene(scene_id)
-                destroyed_ids.append(stash_id)
-                self.logger.info(f"Scene {title} (ID: {scene_id}) destroyed.")
-            elif stash_id and stash_id not in stashbox_scene_ids:
-                if protected_stash_ids and stash_id in protected_stash_ids:
-                    self.logger.debug(
-                        f"Scene {title} (ID: {scene_id}) retained for another tracked performer."
-                    )
-                    continue
-                if has_other_source_provenance(existing_missing_scene, "performer"):
-                    self.logger.debug(
-                        f"Scene {title} (ID: {scene_id}) retained despite performer mismatch "
-                        f"due to other provenance."
-                    )
-                    continue
-                self.missing_stash_client.destroy_scene(scene_id)
-                destroyed_ids.append(stash_id)
-                self.logger.info(
-                    f"Scene {title} (ID: {scene_id}) destroyed as it was no longer found in stashbox scenes."
-                )
-        return destroyed_ids
 
     def _find_local_scene_stash_ids(self, candidate_stash_ids: list[str]) -> set[str]:
         """Look up which candidate stash_ids already exist in local primary Stash."""
@@ -1368,19 +1262,6 @@ class StashCompleter:
                 f"({len(created_ids)} created, {skipped_count} skipped)...",
             )
         return created_ids
-
-    def _log_performer_summary(
-        self, performer_name: str, created_ids: list, destroyed_ids: list
-    ):
-        if created_ids or destroyed_ids:
-            num_created = len(created_ids)
-            num_destroyed = len(destroyed_ids)
-            created_msg = f"{num_created} new missing scenes created. " if num_created > 0 else ""
-            destroyed_msg = f"{num_destroyed} previously missing scenes destroyed." if num_destroyed > 0 else ""
-            msg = f"{created_msg}{destroyed_msg}" if created_msg and destroyed_msg else created_msg or destroyed_msg
-            self.logger.info(f"Performer {performer_name}: {msg}")
-        else:
-            self.logger.info(f"Performer {performer_name}: No changes detected.")
 
     def _log_process_summary(self, process_name: str, num_created: int):
         if num_created > 0:
@@ -1858,7 +1739,7 @@ class StashCompleter:
 
     def _resolve_tags(self) -> list[tuple[str, str]]:
         """Resolve configured tag names to local Stash (tag_id, tag_name) pairs."""
-        selected_tags = self.config.get("performerTags") or []
+        selected_tags = self._get_selection_tags()
         resolved: list[tuple[str, str]] = []
         for tag_name in selected_tags:
             tag = self.local_stash_client.find_tag(tag_name)
@@ -1910,11 +1791,14 @@ class StashCompleter:
                 cleared_orphan_candidates=cleared_orphan_candidates,
                 progress_range=self._subrange(progress_range, 0.85, 0.95),
             )
+            if run_cleanup:
+                self._cleanup_duplicate_missing_scenes()
             self._report_progress(1.0, progress_range)
             return
 
         endpoint = self.config.get("stashboxEndpoint")
         all_studio_stash_ids = []
+        seen_studio_ids: set[str] = set()
         studio_entries_by_id: dict[str, list[tuple[str, list[str]]]] = {}
         for studio in selected_studios:
             studio_stash_id = self._get_stash_id(studio)
@@ -1928,15 +1812,20 @@ class StashCompleter:
             studio_entries_by_id.setdefault(studio_stash_id, []).append(
                 (studio["name"], triggers)
             )
-            all_studio_stash_ids.append(studio_stash_id)
+            if studio_stash_id not in seen_studio_ids:
+                seen_studio_ids.add(studio_stash_id)
+                all_studio_stash_ids.append(studio_stash_id)
             self.logger.info(f"Studio {studio['name']}: Collecting sub-studios...")
             children = self.stashbox_client.find_studio_children(studio_stash_id)
             for child in children:
-                all_studio_stash_ids.append(child["id"])
-                studio_entries_by_id.setdefault(child["id"], []).append(
+                child_id = child["id"]
+                if child_id not in seen_studio_ids:
+                    seen_studio_ids.add(child_id)
+                    all_studio_stash_ids.append(child_id)
+                studio_entries_by_id.setdefault(child_id, []).append(
                     (f"{child['name']} (via {studio['name']})", triggers)
                 )
-                self.logger.debug(f"  Sub-studio: {child['name']} ({child['id']})")
+                self.logger.debug(f"  Sub-studio: {child['name']} ({child_id})")
 
         if not all_studio_stash_ids:
             self.logger.info("No studios with valid Stashbox IDs found.")
@@ -1948,6 +1837,8 @@ class StashCompleter:
                 cleared_orphan_candidates=cleared_orphan_candidates,
                 progress_range=self._subrange(progress_range, 0.85, 0.95),
             )
+            if run_cleanup:
+                self._cleanup_duplicate_missing_scenes()
             self._report_progress(1.0, progress_range)
             return
 
@@ -2034,6 +1925,8 @@ class StashCompleter:
                 cleared_orphan_candidates=cleared_orphan_candidates,
                 progress_range=self._subrange(progress_range, 0.85, 0.95),
             )
+            if run_cleanup:
+                self._cleanup_duplicate_missing_scenes()
             self._report_progress(1.0, progress_range)
             return
 
@@ -2077,6 +1970,8 @@ class StashCompleter:
                 cleared_orphan_candidates=cleared_orphan_candidates,
                 progress_range=self._subrange(progress_range, 0.85, 0.95),
             )
+            if run_cleanup:
+                self._cleanup_duplicate_missing_scenes()
             self._report_progress(1.0, progress_range)
             return
 

@@ -27,7 +27,7 @@ class MissingSceneSource:
 
 @dataclass
 class CompleteTheStashConfiguration:
-    performer_tags: list[str]
+    selection_tags: list[str]
     scene_exclude_tags: list[str]
     stashdb_scene_source: MissingSceneSource | None
     tpdb_scene_source: MissingSceneSource | None
@@ -163,7 +163,7 @@ def get_complete_the_stash_config(
             "Are you missing configuration?"
         )
 
-    performer_tags = [
+    selection_tags = [
         tag.strip() for tag in raw_selection_tags.split(",") if tag.strip()
     ]
     scene_exclude_tags = [
@@ -177,7 +177,7 @@ def get_complete_the_stash_config(
         enable_scene_provenance = True
 
     return CompleteTheStashConfiguration(
-        performer_tags=performer_tags,
+        selection_tags=selection_tags,
         scene_exclude_tags=scene_exclude_tags,
         stashdb_scene_source=stash_db_configuration,
         tpdb_scene_source=tpdb_configuration,
@@ -280,7 +280,7 @@ def execute():
             local_configuration, complete_the_stash_config.stashdb_scene_source
         )
         config = {
-            "performerTags": complete_the_stash_config.performer_tags,
+            "selectionTags": complete_the_stash_config.selection_tags,
             "stashboxEndpoint": complete_the_stash_config.stashdb_scene_source.stashbox_endpoint,
             "sceneExcludeTags": complete_the_stash_config.scene_exclude_tags,
             "enableSceneHooks": complete_the_stash_config.enable_scene_hooks,
@@ -320,7 +320,7 @@ def execute():
         )
 
         config = {
-            "performerTags": complete_the_stash_config.performer_tags,
+            "selectionTags": complete_the_stash_config.selection_tags,
             "stashboxEndpoint": complete_the_stash_config.tpdb_scene_source.stashbox_endpoint,
             "sceneExcludeTags": complete_the_stash_config.scene_exclude_tags,
             "enableSceneHooks": complete_the_stash_config.enable_scene_hooks,

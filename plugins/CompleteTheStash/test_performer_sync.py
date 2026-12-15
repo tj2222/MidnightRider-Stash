@@ -193,12 +193,6 @@ class TestPerformerSyncOptimizations(unittest.TestCase):
         local_stash.find_performers.side_effect = lambda *_args, **_kwargs: [
             dict(local_performer)
         ]
-        local_stash.find_performer.side_effect = lambda pid: {
-            "id": pid,
-            "name": local_performer["name"],
-            "scenes": [],
-            "stash_ids": local_performer["stash_ids"],
-        }
         local_stash.download_performer_image.return_value = "data:image/jpeg;base64,ZmFrZQ=="
         local_stash.find_scenes_paginated.return_value = []
         local_stash.find_scenes_updated_paginated.return_value = []
@@ -208,7 +202,6 @@ class TestPerformerSyncOptimizations(unittest.TestCase):
         missing_stash.find_performers_by_stash_ids.side_effect = lambda _sids: [
             dict(p) for p in missing_performers
         ]
-        missing_stash.find_performer.side_effect = lambda mid: {"id": mid, "scenes": []}
         missing_stash.get_or_create_tag.side_effect = lambda name: {"id": abs(hash(name)) % 1000, "name": name}
         missing_stash.find_all_scenes_with_provenance.return_value = []
         missing_stash.find_scenes_paginated.return_value = []
@@ -719,10 +712,6 @@ class TestPerformerSyncOptimizations(unittest.TestCase):
                 "stash_ids": [{"endpoint": "ep", "stash_id": "p5-second-tracked"}],
             },
         ]
-        local_stash.find_performer.side_effect = [
-            {"id": 1, "name": "Tracked", "scenes": [], "stash_ids": [{"endpoint": "ep", "stash_id": "p1-tracked"}]},
-            {"id": 5, "name": "Second Tracked", "scenes": [], "stash_ids": [{"endpoint": "ep", "stash_id": "p5-second-tracked"}]},
-        ]
         local_stash.find_performers_by_stash_ids.return_value = [
             {
                 "id": 22,
@@ -748,10 +737,6 @@ class TestPerformerSyncOptimizations(unittest.TestCase):
             [
                 {"id": 104, "stash_ids": [{"endpoint": "ep", "stash_id": "p4-missing-existing"}]},
             ],
-        ]
-        missing_stash.find_performer.side_effect = [
-            {"id": 101, "scenes": []},
-            {"id": 105, "scenes": []},
         ]
         missing_stash.create_performer.side_effect = [{"id": 102}, {"id": 103}]
         missing_stash.find_scenes_by_stash_id.return_value = []

@@ -6,7 +6,7 @@ import requests
 from stashapi.stashapp import StashInterface
 
 from constants import DEFAULT_IMAGE_FORMAT, LOCAL_STUDIOS_PER_PAGE, REQUEST_TIMEOUT_SECONDS
-from graphql_queries import PERFORMER_FRAGMENT, SCENE_FRAGMENT, SCENE_UPDATED_FRAGMENT
+from graphql_queries import SCENE_FRAGMENT, SCENE_UPDATED_FRAGMENT
 from stash_types import Performer, Scene, ServerConnection, Studio, Tag
 
 
@@ -104,10 +104,6 @@ class LocalStashClient:
 
     def find_scene_by_id(self, scene_id: int) -> Scene | None:
         return self.local_stash.find_scene(scene_id)
-
-    def find_performer(self, performer_id: int) -> Performer | None:
-        create = False
-        return self.local_stash.find_performer(performer_id, create, PERFORMER_FRAGMENT)
 
     def find_performers_by_stash_ids(self, endpoint: str, stash_ids: list[str]) -> list[Performer]:
         """Find local performers matching any stash_id in `stash_ids` for `endpoint`."""

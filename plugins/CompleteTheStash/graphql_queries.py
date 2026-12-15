@@ -1,45 +1,5 @@
 # GraphQL query fragments and queries
 
-# Performer fragment for finding local/missing performers
-PERFORMER_FRAGMENT = """
-id
-name
-stash_ids {
-    stash_id
-    endpoint
-}
-scenes {
-    id
-    title
-    stash_ids {
-        stash_id
-        endpoint
-    }
-}
-"""
-
-# Performer fragment for missing Stash (includes scene tags/custom_fields for provenance-safe pruning)
-MISSING_PERFORMER_FRAGMENT = """
-id
-name
-stash_ids {
-    stash_id
-    endpoint
-}
-scenes {
-    id
-    title
-    stash_ids {
-        stash_id
-        endpoint
-    }
-    tags {
-        name
-    }
-    custom_fields
-}
-"""
-
 # Lightweight performer fragment for bulk lookup and sync freshness checks
 PERFORMER_SYNC_FRAGMENT = """
 id
@@ -97,73 +57,6 @@ query FindStudio($id: ID!) {
             id
             url
         }
-    }
-}
-"""
-
-QUERY_SCENES = """
-query QueryScenes($stash_ids: [ID!]!, $page: Int!) {
-    queryScenes(
-        input: {
-            performers: {
-                value: $stash_ids,
-                modifier: INCLUDES
-            },
-            per_page: 25,
-            page: $page
-        }
-    ) {
-        scenes {
-            id
-            title
-            details
-            release_date
-            urls {
-                url
-                site {
-                    name
-                    url
-                }
-            }
-            studio {
-                id
-                name
-                parent {
-                    id
-                    name
-                }
-            }
-            images {
-                id
-                url
-            }
-            performers {
-                performer {
-                    id
-                    name
-                    gender
-                    aliases
-                    birth_date
-                    breast_type
-                    cup_size
-                    ethnicity
-                    country
-                    hair_color
-                    eye_color
-                    images {
-                        id
-                        url
-                    }
-                }
-            }
-            duration
-            code
-            tags {
-                id
-                name
-            }
-        }
-        count
     }
 }
 """

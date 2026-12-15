@@ -797,10 +797,6 @@ class TestCompleterAndLocalStashIntegration(unittest.TestCase):
             {"id": 1, "name": "Perf 1", "tags": [], "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}]},
             {"id": 2, "name": "Perf 2", "tags": [], "stash_ids": [{"endpoint": "ep", "stash_id": "p2-sid"}]},
         ]
-        local_stash.find_performer.side_effect = [
-            {"id": 1, "name": "Perf 1", "scenes": [], "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}]},
-            {"id": 2, "name": "Perf 2", "scenes": [], "stash_ids": [{"endpoint": "ep", "stash_id": "p2-sid"}]},
-        ]
         local_stash.find_scenes_paginated.return_value = []
 
         missing_stash = MagicMock()
@@ -808,7 +804,6 @@ class TestCompleterAndLocalStashIntegration(unittest.TestCase):
             {"id": 10, "stash_ids": [{"endpoint": "ep", "stash_id": "p1-sid"}]},
             {"id": 20, "stash_ids": [{"endpoint": "ep", "stash_id": "p2-sid"}]},
         ]
-        missing_stash.find_performer.return_value = {"id": 10, "scenes": []}
         missing_stash.find_scenes_paginated.return_value = []
 
         completer = StashCompleter(
