@@ -4,7 +4,7 @@
 
 This plugin compares your primary Stash library against StashDB and/or TPDB and creates any missing scenes in a separate "missing Stash" instance, organized by **performers**, **studios**, or **tags**.
 
-This plugin does not add, modify, or delete anything in your main Stash instance. It reads your configured selection tags from your main Stash (matching tagged performers, tagged studios + their stashbox sub-studios, and child tags under the configured selection tags), queries StashDB/TPDB for scenes, and creates the missing scenes in your separate missing Stash instance so you can filter and browse what you don't have yet.
+By default, this plugin does not add, modify, or delete anything in your main Stash instance (unless you enable optional fingerprint tagging for unmatched scenes, which only adds/removes the `cts_needs_match` tag on your main Stash). It reads your configured selection tags from your main Stash (matching tagged performers, tagged studios + their stashbox sub-studios, and child tags under the configured selection tags), queries StashDB/TPDB for scenes, and creates the missing scenes in your separate missing Stash instance so you can filter and browse what you don't have yet.
 
 Complete The Stash requires `stashapp-tools` to be installed:
 
@@ -26,6 +26,7 @@ You can find the original plugin here: https://github.com/Serechops/Serechops-St
 - **Scene provenance tracking**: Optionally annotate why each missing scene exists using `cts_performer`, `cts_studio`, and `cts_tag` tags, per-source custom fields, and a prepended description header (`enableSceneProvenance`, enabled by default). Scenes whose last remaining `cts_*` provenance is cleared are automatically pruned from missing Stash.
 - **Automatic & incremental cleanup**: Removes missing scenes once you add or match them in your main Stash — incrementally at the end of runs, on-demand via **Remove Newly-Added Scenes**, or immediately via optional scene hooks.
 - **StashDB rate limiting & SQLite caching**: Enforces 60 req/min rate limiting, large pages/batched queries, and an incremental local SQLite cache (clearable via **Clear StashDB Cache**). Tag resolution downloads and incrementally caches the full StashDB tag catalog locally (matching by stash-box ID, then canonical name, then alias) so local tag names are never sent to StashDB or TPDB.
+- **Optional fingerprint matching (`cts_needs_match`)**: Optionally match primary Stash scenes that lack a stash-box ID against missing scenes by file fingerprint (`oshash`, `md5`, `phash` with Hamming distance ≤ 4 and duration tolerance), tagging matches with `cts_needs_match` on your primary Stash for easy review while still creating them in missing Stash, and automatically removing `cts_needs_match` once matched to a stash-box ID (`tagUnmatchedByFingerprint`, disabled by default).
 
 ## Setting up a second (or a third) Stash instance
 
@@ -77,6 +78,8 @@ Optional configuration values:
   - Automatically remove missing scenes from missing Stash instances when matching scenes are created or updated in your main Stash (requires uncommenting the `hooks` block in `CompleteTheStash.yml`; adds a few seconds per scene update).
 - **Record scene provenance**
   - Record why each missing scene exists via `cts_performer`/`cts_studio`/`cts_tag` tags, custom fields, and a prepended description header (defaults to enabled when unset).
+- **Tag unmatched scenes by fingerprint**
+  - Match primary Stash scenes without a stash-box ID against missing scenes by file fingerprint (`oshash`, `md5`, `phash`) and tag them with `cts_needs_match` on your primary Stash instance (`cts_needs_match` is removed automatically once a scene receives a stash-box ID; note existing cached StashDB scenes need **Clear StashDB Cache** or a periodic full resync before their fingerprints are populated).
 
 ## Usage
 

@@ -183,6 +183,11 @@ class StashDbClient(StashboxClient):
         }
         duration
         code
+        fingerprints {
+            hash
+            algorithm
+            duration
+        }
         tags {
             id
             name

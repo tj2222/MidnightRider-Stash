@@ -11,9 +11,12 @@ from urllib.parse import parse_qs, urlparse
 from constants import (
     LOCAL_SCENES_PER_PAGE,
     LOCAL_STUDIOS_PER_PAGE,
+    NEEDS_MATCH_TAG_NAME,
     PERFORMERS_PER_PAGE,
     PROGRESS_LOG_INTERVAL_SECONDS,
+    STASHDB_ENDPOINT,
 )
+from FingerprintMatcher import FingerprintIndex, extract_local_scene_fingerprints
 from graphql_queries import (
     LOCAL_STUDIO_SYNC_FRAGMENT,
     LOCAL_TAG_SYNC_FRAGMENT,
@@ -123,6 +126,349 @@ class StashCompleter:
     def _is_provenance_enabled(self) -> bool:
         value = self.config.get("enableSceneProvenance")
         return True if value is None else bool(value)
+
+    def _is_fingerprint_tagging_enabled(self) -> bool:
+        return bool(self.config.get("tagUnmatchedByFingerprint", False))
+
+    def _local_fingerprint_cache_key(self, endpoint: str) -> str:
+        conn = getattr(self.local_stash_client, "server_connection", None)
+        local_url = None
+        if isinstance(conn, dict):
+            scheme = conn.get("Scheme") or conn.get("scheme")
+            host = conn.get("Host") or conn.get("host")
+            port = conn.get("Port") or conn.get("port")
+            if host:
+                local_url = f"{scheme or 'http'}://{host}:{port or ''}"
+        return f"{local_url or 'local'}|{endpoint}"
+
+    def _sync_local_fingerprint_cache(self, endpoint: str) -> str:
+        """Backfill or incrementally update cached fingerprints for unmatched local scenes."""
+        assert self._cache is not None
+        fp_cache_key = self._local_fingerprint_cache_key(endpoint)
+        hit, watermark = self._cache.get_metadata(
+            fp_cache_key,
+            "local_fingerprints",
+            "watermark",
+            ttl_seconds=None,
+        )
+        if hit and isinstance(watermark, str) and watermark:
+            watermark_dt = parse_iso_timestamp(watermark)
+            self.logger.info(
+                f"Incrementally syncing local scene fingerprints updated since {watermark}..."
+            )
+            upserts: list[tuple[str, str, str, int | None]] = []
+            delete_scene_ids: list[str] = []
+            newest_updated_at: str | None = None
+            page = 1
+            scanned = 0
+            last_log = self._clock()
+            reached_watermark = False
+
+            while True:
+                batch = self.local_stash_client.find_all_scenes_updated_for_fingerprints_paginated(
+                    page, LOCAL_SCENES_PER_PAGE
+                )
+                if not batch:
+                    break
+                if page == 1:
+                    newest_updated_at = batch[0].get("updated_at")
+                for scene in batch:
+                    if not isinstance(scene, dict):
+                        continue
+                    scanned += 1
+                    scene_updated = scene.get("updated_at")
+                    if scene_updated and parse_iso_timestamp(scene_updated) < watermark_dt:
+                        reached_watermark = True
+                        break
+                    sid = str(scene.get("id") or "")
+                    if not sid:
+                        continue
+                    if self._get_stash_id(scene):
+                        delete_scene_ids.append(sid)
+                    else:
+                        fps = extract_local_scene_fingerprints(scene)
+                        delete_scene_ids.append(sid)
+                        for alg, norm_hash, dur in fps:
+                            upserts.append((sid, alg, norm_hash, dur))
+                self.logger.debug(
+                    f"Local fingerprint delta sync: page {page} scanned {len(batch)} scene(s) "
+                    f"({scanned} total)."
+                )
+                last_log = self._maybe_log_progress(
+                    last_log,
+                    f"Syncing local scene fingerprints incrementally: {scanned} scene(s) checked...",
+                )
+                if reached_watermark or len(batch) < LOCAL_SCENES_PER_PAGE:
+                    break
+                page += 1
+
+            self._cache.upsert_and_delete_local_scene_fingerprints(
+                fp_cache_key, upserts, delete_scene_ids
+            )
+            if newest_updated_at:
+                self._cache.set_metadata(
+                    fp_cache_key,
+                    "local_fingerprints",
+                    "watermark",
+                    newest_updated_at,
+                    time.time(),
+                )
+            self.logger.info(
+                f"Local fingerprint delta sync finished: checked {scanned} scene(s), "
+                f"updated {len(upserts)} fingerprint(s)."
+            )
+            return fp_cache_key
+
+        self.logger.info(
+            f"Backfilling local scene fingerprints (scenes without {endpoint} stash_id)..."
+        )
+        self._cache.clear_local_scene_fingerprints(fp_cache_key)
+        initial_watermark: str | None = None
+        try:
+            latest = self.local_stash_client.find_all_scenes_updated_for_fingerprints_paginated(
+                1, 1
+            )
+            if latest and isinstance(latest[0], dict):
+                initial_watermark = latest[0].get("updated_at")
+        except Exception as exc:
+            self.logger.debug(f"Could not peek initial fingerprint watermark ({exc}).")
+
+        page = 1
+        total_count: int | None = None
+        scanned = 0
+        stored_rows = 0
+        max_updated_at: str | None = None
+        last_log = self._clock()
+        while True:
+            result = self.local_stash_client.find_unmatched_scenes_fingerprints_paginated(
+                endpoint, page, LOCAL_SCENES_PER_PAGE, get_count=(page == 1)
+            )
+            if isinstance(result, tuple) and len(result) == 2:
+                total_count, batch = result
+            else:
+                batch = result
+            if not batch:
+                break
+            page_rows: list[tuple[str, str, str, int | None]] = []
+            for scene in batch:
+                if not isinstance(scene, dict):
+                    continue
+                scanned += 1
+                sid = str(scene.get("id") or "")
+                if not sid:
+                    continue
+                scene_updated = scene.get("updated_at")
+                if scene_updated and (
+                    max_updated_at is None
+                    or parse_iso_timestamp(scene_updated) > parse_iso_timestamp(max_updated_at)
+                ):
+                    max_updated_at = scene_updated
+                for alg, norm_hash, dur in extract_local_scene_fingerprints(scene):
+                    page_rows.append((sid, alg, norm_hash, dur))
+            if page_rows:
+                self._cache.insert_local_scene_fingerprints(fp_cache_key, page_rows)
+                stored_rows += len(page_rows)
+            total_suffix = f"/{total_count}" if total_count is not None else ""
+            self.logger.debug(
+                f"Local fingerprint backfill: page {page} fetched {len(batch)} scene(s) "
+                f"({scanned}{total_suffix} total, {stored_rows} fingerprint(s))."
+            )
+            last_log = self._maybe_log_progress(
+                last_log,
+                f"Backfilling local scene fingerprints: {scanned}{total_suffix} scene(s) processed...",
+            )
+            if len(batch) < LOCAL_SCENES_PER_PAGE:
+                break
+            page += 1
+
+        watermark_to_save = initial_watermark or max_updated_at
+        if watermark_to_save:
+            self._cache.set_metadata(
+                fp_cache_key,
+                "local_fingerprints",
+                "watermark",
+                watermark_to_save,
+                time.time(),
+            )
+        self.logger.info(
+            f"Local fingerprint backfill finished: {scanned} unmatched scene(s), "
+            f"{stored_rows} fingerprint(s) cached."
+        )
+        return fp_cache_key
+
+    def _iter_live_unmatched_local_fingerprints(
+        self, endpoint: str
+    ) -> list[tuple[str, str, str, int | None]]:
+        rows: list[tuple[str, str, str, int | None]] = []
+        page = 1
+        while True:
+            result = self.local_stash_client.find_unmatched_scenes_fingerprints_paginated(
+                endpoint, page, LOCAL_SCENES_PER_PAGE, get_count=(page == 1)
+            )
+            batch = result[1] if isinstance(result, tuple) and len(result) == 2 else result
+            if not batch:
+                break
+            for scene in batch:
+                if not isinstance(scene, dict):
+                    continue
+                sid = str(scene.get("id") or "")
+                if not sid:
+                    continue
+                for alg, norm_hash, dur in extract_local_scene_fingerprints(scene):
+                    rows.append((sid, alg, norm_hash, dur))
+            if len(batch) < LOCAL_SCENES_PER_PAGE:
+                break
+            page += 1
+        return rows
+
+    def _collect_unmatched_stashbox_scenes(
+        self,
+        filtered_scenes: list[dict],
+        missing_scenes: list[dict],
+        existing_missing_scenes: list[dict],
+    ) -> list[dict]:
+        target_ids = {s.get("id") for s in missing_scenes if s.get("id")}
+        target_ids.update(
+            sid for s in existing_missing_scenes if (sid := self._get_stash_id(s))
+        )
+        return [s for s in filtered_scenes if s.get("id") in target_ids]
+
+    def _iter_local_scenes_with_tag(self, tag_id: str) -> list[dict]:
+        """Return all local Stash scenes currently tagged with `tag_id`."""
+        scenes: list[dict] = []
+        page = 1
+        while True:
+            batch = self.local_stash_client.find_scenes_by_tag_paginated(
+                tag_id, page, LOCAL_SCENES_PER_PAGE
+            )
+            if not batch:
+                break
+            for scene in batch:
+                if isinstance(scene, dict):
+                    scenes.append(scene)
+            if len(batch) < LOCAL_SCENES_PER_PAGE:
+                break
+            page += 1
+        return scenes
+
+    def _tag_unmatched_local_scenes_by_fingerprint(
+        self, stashbox_scenes: list[dict]
+    ) -> list[str]:
+        """Match un-stash-id'd local scenes against missing stashbox scenes by fingerprint and tag them."""
+        if not self._is_fingerprint_tagging_enabled():
+            return []
+        endpoint = self.config.get("stashboxEndpoint")
+        if not endpoint or not stashbox_scenes:
+            return []
+
+        deduped_scenes = self._deduplicate_scenes(stashbox_scenes)
+        missing_fp_field = sum(1 for s in deduped_scenes if "fingerprints" not in s)
+        if missing_fp_field > 0 and endpoint == STASHDB_ENDPOINT:
+            self.logger.warning(
+                f"{missing_fp_field}/{len(deduped_scenes)} missing scene(s) from cache lack "
+                "fingerprint data; run 'Clear StashDB Cache' to populate fingerprints for existing cached scenes."
+            )
+
+        index = FingerprintIndex.from_stashbox_scenes(deduped_scenes)
+        if index.is_empty:
+            self.logger.info(
+                "No missing scenes have usable fingerprints for local matching."
+            )
+            return []
+
+        if self._cache is not None:
+            fp_cache_key = self._sync_local_fingerprint_cache(endpoint)
+            fp_rows = self._cache.iter_local_scene_fingerprints(fp_cache_key)
+        else:
+            fp_rows = iter(self._iter_live_unmatched_local_fingerprints(endpoint))
+
+        best_match_by_scene: dict[str, tuple[str, str, int]] = {}
+        scanned_rows = 0
+        for local_sid, alg, norm_hash, dur in fp_rows:
+            scanned_rows += 1
+            existing_best = best_match_by_scene.get(local_sid)
+            if existing_best is not None and existing_best[2] == 0:
+                continue
+            match = index.find_best_match([(alg, norm_hash, dur)])
+            if match is not None and (
+                existing_best is None or match[2] < existing_best[2]
+            ):
+                best_match_by_scene[local_sid] = match
+
+        if not best_match_by_scene:
+            self.logger.info(
+                f"Fingerprint matching checked {scanned_rows} local fingerprint(s) against "
+                f"{index.scene_count} missing scene(s): 0 match(es) found."
+            )
+            return []
+
+        matched_ids = list(best_match_by_scene.keys())
+        tag = self.local_stash_client.get_or_create_tag(NEEDS_MATCH_TAG_NAME, create=False)
+        already_tagged_ids: set[str] = set()
+        if tag and tag.get("id"):
+            already_tagged_ids = {
+                str(s["id"])
+                for s in self._iter_local_scenes_with_tag(str(tag["id"]))
+                if s.get("id")
+            }
+
+        to_tag = [sid for sid in matched_ids if sid not in already_tagged_ids]
+        if not to_tag:
+            self.logger.info(
+                f"Fingerprint matching checked {scanned_rows} local fingerprint(s) against "
+                f"{index.scene_count} missing scene(s): all {len(matched_ids)} matched scene(s) "
+                f"already tagged with '{NEEDS_MATCH_TAG_NAME}'."
+            )
+            return []
+
+        if not tag or not tag.get("id"):
+            tag = self.local_stash_client.get_or_create_tag(NEEDS_MATCH_TAG_NAME, create=True)
+            if not tag or not tag.get("id"):
+                self.logger.warning(
+                    f"Could not find or create tag '{NEEDS_MATCH_TAG_NAME}' on local Stash."
+                )
+                return []
+
+        for local_sid in to_tag:
+            remote_sid, alg, dist = best_match_by_scene[local_sid]
+            self.logger.debug(
+                f"Fingerprint match ({alg}, distance={dist}): local scene {local_sid} "
+                f"matches missing stashbox scene {remote_sid}; tagging with '{NEEDS_MATCH_TAG_NAME}'."
+            )
+        self.local_stash_client.bulk_update_scene_tags(to_tag, str(tag["id"]), "ADD")
+        skipped = len(matched_ids) - len(to_tag)
+        skipped_note = f" ({skipped} already tagged)" if skipped > 0 else ""
+        self.logger.info(
+            f"Fingerprint matching checked {scanned_rows} local fingerprint(s) against "
+            f"{index.scene_count} missing scene(s): tagged {len(to_tag)} local scene(s) "
+            f"with '{NEEDS_MATCH_TAG_NAME}'{skipped_note}."
+        )
+        return to_tag
+
+    def _cleanup_matched_needs_match_tags(self) -> int:
+        """Remove `cts_needs_match` from local scenes that now have a stashbox ID."""
+        if not self._is_fingerprint_tagging_enabled():
+            return 0
+        endpoint = self.config.get("stashboxEndpoint")
+        if not endpoint:
+            return 0
+        tag = self.local_stash_client.get_or_create_tag(NEEDS_MATCH_TAG_NAME, create=False)
+        if not tag or not tag.get("id"):
+            return 0
+
+        tag_id = str(tag["id"])
+        resolved_ids = [
+            str(scene["id"])
+            for scene in self._iter_local_scenes_with_tag(tag_id)
+            if scene.get("id") and self._get_stash_id(scene)
+        ]
+
+        if resolved_ids:
+            self.local_stash_client.bulk_update_scene_tags(resolved_ids, tag_id, "REMOVE")
+            self.logger.info(
+                f"Removed '{NEEDS_MATCH_TAG_NAME}' from {len(resolved_ids)} matched local scene(s)."
+            )
+        return len(resolved_ids)
 
     @staticmethod
     def _extract_tag_stash_ids(tag: dict[str, Any]) -> list[dict[str, str]] | None:
@@ -1161,6 +1507,8 @@ class StashCompleter:
         existing_missing_scenes: list[dict[str, Any]] | None = None,
         known_missing_performers_by_stash_id: dict[str, int] | None = None,
         progress_range: tuple[float, float] | None = (0.0, 1.0),
+        run_fingerprint_tagging: bool = True,
+        fingerprint_scenes_collector: list[dict] | None = None,
     ):
         self._report_progress(0.0, progress_range)
         selected_local_performers = self.find_selected_local_performers()
@@ -1329,6 +1677,14 @@ class StashCompleter:
             cleared_orphan_candidates=cleared_orphan_candidates,
             progress_range=self._subrange(progress_range, 0.85, 0.95),
         )
+        if self._is_fingerprint_tagging_enabled():
+            target_scenes = self._collect_unmatched_stashbox_scenes(
+                filtered_scenes, missing_scenes, existing_missing_scenes
+            )
+            if fingerprint_scenes_collector is not None:
+                fingerprint_scenes_collector.extend(target_scenes)
+            elif run_fingerprint_tagging:
+                self._tag_unmatched_local_scenes_by_fingerprint(target_scenes)
         if run_cleanup:
             self._cleanup_duplicate_missing_scenes()
         self._report_progress(1.0, progress_range)
@@ -1554,9 +1910,11 @@ class StashCompleter:
                 ttl_seconds=None,
             )
             if hit and isinstance(watermark, str) and watermark:
-                return self._cleanup_duplicate_missing_scenes_incremental(
+                destroyed = self._cleanup_duplicate_missing_scenes_incremental(
                     endpoint, watermark_key, watermark
                 )
+                self._cleanup_matched_needs_match_tags()
+                return destroyed
 
         initial_watermark: str | None = None
         if self._cache is not None and endpoint:
@@ -1581,6 +1939,7 @@ class StashCompleter:
                 time.time(),
             )
             self.logger.debug(f"Saved initial local cleanup watermark: {initial_watermark}")
+        self._cleanup_matched_needs_match_tags()
         return destroyed_count
 
     def _cleanup_duplicate_missing_scenes_incremental(
@@ -3025,6 +3384,8 @@ class StashCompleter:
         existing_missing_scenes: list[dict[str, Any]] | None = None,
         known_missing_performers_by_stash_id: dict[str, int] | None = None,
         progress_range: tuple[float, float] | None = (0.0, 1.0),
+        run_fingerprint_tagging: bool = True,
+        fingerprint_scenes_collector: list[dict] | None = None,
     ):
         self._report_progress(0.0, progress_range)
         selected_studios = self.find_selected_local_studios()
@@ -3194,6 +3555,14 @@ class StashCompleter:
         self._sync_studios_from_local(
             progress_range=self._subrange(progress_range, 0.91, 0.96)
         )
+        if self._is_fingerprint_tagging_enabled():
+            target_scenes = self._collect_unmatched_stashbox_scenes(
+                filtered_scenes, missing_scenes, existing_missing_scenes
+            )
+            if fingerprint_scenes_collector is not None:
+                fingerprint_scenes_collector.extend(target_scenes)
+            elif run_fingerprint_tagging:
+                self._tag_unmatched_local_scenes_by_fingerprint(target_scenes)
         if run_cleanup:
             self._cleanup_duplicate_missing_scenes()
         self._report_progress(1.0, progress_range)
@@ -3207,6 +3576,8 @@ class StashCompleter:
         existing_missing_scenes: list[dict[str, Any]] | None = None,
         known_missing_performers_by_stash_id: dict[str, int] | None = None,
         progress_range: tuple[float, float] | None = (0.0, 1.0),
+        run_fingerprint_tagging: bool = True,
+        fingerprint_scenes_collector: list[dict] | None = None,
     ):
         self._report_progress(0.0, progress_range)
         resolved_parent_tags = self._resolve_tags()
@@ -3383,6 +3754,14 @@ class StashCompleter:
         self._sync_tags_from_local(
             progress_range=self._subrange(progress_range, 0.91, 0.96)
         )
+        if self._is_fingerprint_tagging_enabled():
+            target_scenes = self._collect_unmatched_stashbox_scenes(
+                filtered_scenes, missing_scenes, existing_missing_scenes
+            )
+            if fingerprint_scenes_collector is not None:
+                fingerprint_scenes_collector.extend(target_scenes)
+            elif run_fingerprint_tagging:
+                self._tag_unmatched_local_scenes_by_fingerprint(target_scenes)
         if run_cleanup:
             self._cleanup_duplicate_missing_scenes()
         self._report_progress(1.0, progress_range)
@@ -3396,6 +3775,7 @@ class StashCompleter:
         self._report_progress(0.03)
         cleared_orphan_candidates: set[str] = set()
         known_missing_performers_by_stash_id: dict[str, int] = {}
+        fingerprint_scenes_collector: list[dict] = []
         self.process_performers(
             run_cleanup=False,
             prune_orphans=False,
@@ -3403,6 +3783,8 @@ class StashCompleter:
             existing_missing_scenes=existing_missing_scenes,
             known_missing_performers_by_stash_id=known_missing_performers_by_stash_id,
             progress_range=(0.03, 0.55),
+            run_fingerprint_tagging=False,
+            fingerprint_scenes_collector=fingerprint_scenes_collector,
         )
         self.process_studios(
             run_cleanup=False,
@@ -3411,6 +3793,8 @@ class StashCompleter:
             existing_missing_scenes=existing_missing_scenes,
             known_missing_performers_by_stash_id=known_missing_performers_by_stash_id,
             progress_range=(0.55, 0.80),
+            run_fingerprint_tagging=False,
+            fingerprint_scenes_collector=fingerprint_scenes_collector,
         )
         self.process_tags(
             run_cleanup=False,
@@ -3419,12 +3803,16 @@ class StashCompleter:
             existing_missing_scenes=existing_missing_scenes,
             known_missing_performers_by_stash_id=known_missing_performers_by_stash_id,
             progress_range=(0.80, 0.95),
+            run_fingerprint_tagging=False,
+            fingerprint_scenes_collector=fingerprint_scenes_collector,
         )
         self._prune_orphaned_provenance_scenes(
             cleared_orphan_candidates,
             existing_missing_scenes=existing_missing_scenes,
             progress_range=(0.95, 0.98),
         )
+        if self._is_fingerprint_tagging_enabled() and fingerprint_scenes_collector:
+            self._tag_unmatched_local_scenes_by_fingerprint(fingerprint_scenes_collector)
         self._cleanup_duplicate_missing_scenes()
         self._report_progress(1.0)
         self.logger.info("Update All complete.")

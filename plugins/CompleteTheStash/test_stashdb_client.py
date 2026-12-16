@@ -1129,7 +1129,7 @@ class TestProgressAndDebugLogging(unittest.TestCase):
 
             with StashboxCache(db_path) as cache:
                 version = cache._conn.execute("PRAGMA user_version").fetchone()[0]
-                self.assertEqual(version, 3)
+                self.assertEqual(version, 4)
 
                 indexes = {
                     row[0]
@@ -1234,7 +1234,7 @@ class TestProgressAndDebugLogging(unittest.TestCase):
             conn.close()
 
             with StashboxCache(db_path) as cache:
-                self.assertEqual(cache._conn.execute("PRAGMA user_version").fetchone()[0], 3)
+                self.assertEqual(cache._conn.execute("PRAGMA user_version").fetchone()[0], 4)
                 indexes = {
                     row[0]
                     for row in cache._conn.execute(

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _SQLITE_PARAM_CHUNK = 500
 
 
@@ -90,8 +90,14 @@ class StashboxCache:
         current_version = self._conn.execute("PRAGMA user_version").fetchone()[0]
         if current_version != SCHEMA_VERSION:
             with self._conn:
-                if current_version not in (0, 1, 2):
-                    for table in ("scene_entities", "scenes", "entity_sync", "metadata_cache"):
+                if current_version not in (0, 1, 2, 3):
+                    for table in (
+                        "local_scene_fingerprints",
+                        "scene_entities",
+                        "scenes",
+                        "entity_sync",
+                        "metadata_cache",
+                    ):
                         self._conn.execute(f"DROP TABLE IF EXISTS {table}")
                 self._conn.execute(
                     """
@@ -148,6 +154,18 @@ class StashboxCache:
                     )
                     """
                 )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS local_scene_fingerprints (
+                        endpoint TEXT NOT NULL,
+                        scene_id TEXT NOT NULL,
+                        algorithm TEXT NOT NULL,
+                        hash TEXT NOT NULL,
+                        duration INTEGER,
+                        PRIMARY KEY (endpoint, scene_id, algorithm, hash)
+                    )
+                    """
+                )
                 self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def close(self) -> None:
@@ -160,12 +178,13 @@ class StashboxCache:
         self.close()
 
     def clear(self) -> None:
-        """Delete all cached scenes, sync states, and metadata."""
+        """Delete all cached scenes, sync states, metadata, and local fingerprints."""
         with self._conn:
             self._conn.execute("DELETE FROM scene_entities")
             self._conn.execute("DELETE FROM scenes")
             self._conn.execute("DELETE FROM entity_sync")
             self._conn.execute("DELETE FROM metadata_cache")
+            self._conn.execute("DELETE FROM local_scene_fingerprints")
 
     def get_entity_sync_states(
         self, endpoint: str, entity_type: str, entity_ids: list[str]
@@ -655,3 +674,105 @@ class StashboxCache:
                         """,
                         [endpoint, category, *chunk],
                     )
+
+    def clear_local_scene_fingerprints(self, endpoint: str) -> None:
+        """Delete cached local scene fingerprints and watermark for `endpoint`."""
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM local_scene_fingerprints WHERE endpoint = ?",
+                (endpoint,),
+            )
+            self._conn.execute(
+                "DELETE FROM metadata_cache WHERE endpoint = ? AND category = ?",
+                (endpoint, "local_fingerprints"),
+            )
+
+    def insert_local_scene_fingerprints(
+        self,
+        endpoint: str,
+        rows: list[tuple[str, str, str, int | None]],
+    ) -> None:
+        """Insert a batch of (scene_id, algorithm, hash, duration) rows for `endpoint`."""
+        if not rows:
+            return
+        with self._conn:
+            self._conn.executemany(
+                """
+                INSERT OR REPLACE INTO local_scene_fingerprints
+                    (endpoint, scene_id, algorithm, hash, duration)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                [(endpoint, sid, alg, h, dur) for sid, alg, h, dur in rows],
+            )
+
+    def replace_local_scene_fingerprints(
+        self,
+        endpoint: str,
+        rows: list[tuple[str, str, str, int | None]],
+    ) -> None:
+        """Replace all cached local scene fingerprints for `endpoint` atomically."""
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM local_scene_fingerprints WHERE endpoint = ?",
+                (endpoint,),
+            )
+            if rows:
+                self._conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO local_scene_fingerprints
+                        (endpoint, scene_id, algorithm, hash, duration)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    [(endpoint, sid, alg, h, dur) for sid, alg, h, dur in rows],
+                )
+
+    def upsert_and_delete_local_scene_fingerprints(
+        self,
+        endpoint: str,
+        upserts: list[tuple[str, str, str, int | None]],
+        delete_scene_ids: list[str],
+    ) -> None:
+        """Replace fingerprints for updated local scenes and remove matched/deleted ones."""
+        affected_ids = sorted(set(delete_scene_ids) | {sid for sid, _, _, _ in upserts})
+        if not affected_ids and not upserts:
+            return
+        with self._conn:
+            for chunk in _chunked(affected_ids):
+                placeholders = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    f"""
+                    DELETE FROM local_scene_fingerprints
+                    WHERE endpoint = ? AND scene_id IN ({placeholders})
+                    """,
+                    [endpoint, *chunk],
+                )
+            if upserts:
+                self._conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO local_scene_fingerprints
+                        (endpoint, scene_id, algorithm, hash, duration)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    [(endpoint, sid, alg, h, dur) for sid, alg, h, dur in upserts],
+                )
+
+    def iter_local_scene_fingerprints(
+        self, endpoint: str
+    ) -> Iterator[tuple[str, str, str, int | None]]:
+        """Yield (scene_id, algorithm, hash, duration) tuples for `endpoint` sequentially."""
+        cur = self._conn.cursor()
+        cur.row_factory = None
+        try:
+            # Unary '+' disables the primary-key index so SQLite reads sequentially by rowid.
+            cur.execute(
+                """
+                SELECT scene_id, algorithm, hash, duration
+                FROM local_scene_fingerprints
+                WHERE +endpoint = ?
+                """,
+                (endpoint,),
+            )
+            for row in cur:
+                yield row[0], row[1], row[2], row[3]
+        finally:
+            cur.close()

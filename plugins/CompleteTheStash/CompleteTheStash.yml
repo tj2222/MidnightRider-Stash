@@ -77,3 +77,7 @@ settings:
     displayName: Record scene provenance
     description: Record why each missing scene exists (via cts_performer/cts_studio/cts_tag tags, custom fields, and a prepended description header). Defaults to enabled when unset.
     type: BOOLEAN
+  tagUnmatchedByFingerprint:
+    displayName: Tag unmatched scenes by fingerprint
+    description: "Match primary Stash scenes without a stash-box ID against missing scenes by file fingerprint (oshash, md5, phash) and tag them with cts_needs_match on the primary Stash instance."
+    type: BOOLEAN

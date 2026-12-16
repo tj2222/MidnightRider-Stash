@@ -168,3 +168,35 @@ query FindStudio($id: ID!) {
     }
 }
 """
+
+LOCAL_SCENE_FINGERPRINT_FRAGMENT = """
+id
+updated_at
+stash_ids {
+    stash_id
+    endpoint
+}
+files {
+    duration
+    fingerprints {
+        type
+        value
+    }
+}
+"""
+
+LOCAL_SCENE_NEEDS_MATCH_FRAGMENT = """
+id
+stash_ids {
+    stash_id
+    endpoint
+}
+"""
+
+BULK_SCENE_UPDATE_MUTATION = """
+mutation BulkSceneUpdate($input: BulkSceneUpdateInput!) {
+    bulkSceneUpdate(input: $input) {
+        id
+    }
+}
+"""

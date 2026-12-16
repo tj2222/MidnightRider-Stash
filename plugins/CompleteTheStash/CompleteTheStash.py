@@ -33,6 +33,7 @@ class CompleteTheStashConfiguration:
     tpdb_scene_source: MissingSceneSource | None
     enable_scene_hooks: bool
     enable_scene_provenance: bool = True
+    tag_unmatched_by_fingerprint: bool = False
 
 
 def parse_url(url):
@@ -183,6 +184,7 @@ def get_complete_the_stash_config(
         tpdb_scene_source=tpdb_configuration,
         enable_scene_hooks=complete_the_stash_config.get("enableSceneHooks", False),
         enable_scene_provenance=bool(enable_scene_provenance),
+        tag_unmatched_by_fingerprint=bool(complete_the_stash_config.get("tagUnmatchedByFingerprint", False)),
     )
 
 
@@ -285,6 +287,7 @@ def execute():
             "sceneExcludeTags": complete_the_stash_config.scene_exclude_tags,
             "enableSceneHooks": complete_the_stash_config.enable_scene_hooks,
             "enableSceneProvenance": complete_the_stash_config.enable_scene_provenance,
+            "tagUnmatchedByFingerprint": complete_the_stash_config.tag_unmatched_by_fingerprint,
         }
         with StashboxCache(get_default_cache_path()) as stashbox_cache:
             stashbox_client = StashDbClient(
@@ -325,6 +328,7 @@ def execute():
             "sceneExcludeTags": complete_the_stash_config.scene_exclude_tags,
             "enableSceneHooks": complete_the_stash_config.enable_scene_hooks,
             "enableSceneProvenance": complete_the_stash_config.enable_scene_provenance,
+            "tagUnmatchedByFingerprint": complete_the_stash_config.tag_unmatched_by_fingerprint,
         }
         with StashboxCache(get_default_cache_path()) as stashbox_cache:
             stash_completer = StashCompleter(

@@ -5,8 +5,16 @@ from typing import Any
 import requests
 from stashapi.stashapp import StashInterface
 
-from constants import DEFAULT_IMAGE_FORMAT, LOCAL_STUDIOS_PER_PAGE, REQUEST_TIMEOUT_SECONDS
+from constants import (
+    DEFAULT_IMAGE_FORMAT,
+    LOCAL_SCENES_PER_PAGE,
+    LOCAL_STUDIOS_PER_PAGE,
+    REQUEST_TIMEOUT_SECONDS,
+)
 from graphql_queries import (
+    BULK_SCENE_UPDATE_MUTATION,
+    LOCAL_SCENE_FINGERPRINT_FRAGMENT,
+    LOCAL_SCENE_NEEDS_MATCH_FRAGMENT,
     LOCAL_STUDIO_HIERARCHY_FRAGMENT,
     LOCAL_STUDIO_SYNC_FRAGMENT,
     LOCAL_TAG_SYNC_FRAGMENT,
@@ -328,4 +336,90 @@ class LocalStashClient:
             return self.local_stash.find_tags(
                 tag_filter,
                 fragment="id name children { id }",
+            )
+
+    def get_or_create_tag(self, tag_name: str, create: bool = True) -> Tag | None:
+        tag = self.find_tag(tag_name)
+        if not tag and create:
+            tag = self.local_stash.create_tag({"name": tag_name})
+        return tag
+
+    def find_unmatched_scenes_fingerprints_paginated(
+        self,
+        endpoint: str,
+        page: int,
+        per_page: int,
+        get_count: bool = False,
+    ) -> list[Scene] | tuple[int, list[Scene]]:
+        """Find local scenes without a stash_id for `endpoint` with file fingerprints."""
+        criterion = {
+            "stash_id_endpoint": {
+                "endpoint": endpoint,
+                "modifier": "IS_NULL",
+            }
+        }
+        page_filter = {"page": page, "per_page": per_page}
+        if get_count:
+            return self.local_stash.find_scenes(
+                criterion,
+                filter=page_filter,
+                fragment=LOCAL_SCENE_FINGERPRINT_FRAGMENT,
+                get_count=True,
+            )
+        return self.local_stash.find_scenes(
+            criterion,
+            filter=page_filter,
+            fragment=LOCAL_SCENE_FINGERPRINT_FRAGMENT,
+        )
+
+    def find_all_scenes_updated_for_fingerprints_paginated(
+        self, page: int, per_page: int
+    ) -> list[Scene]:
+        """Find all local scenes newest updated_at first for incremental fingerprint sync."""
+        return self.local_stash.find_scenes(
+            {},
+            filter={
+                "page": page,
+                "per_page": per_page,
+                "sort": "updated_at",
+                "direction": "DESC",
+            },
+            fragment=LOCAL_SCENE_FINGERPRINT_FRAGMENT,
+        )
+
+    def find_scenes_by_tag_paginated(
+        self, tag_id: str, page: int, per_page: int
+    ) -> list[Scene]:
+        """Find local scenes carrying exact tag `tag_id`."""
+        return self.local_stash.find_scenes(
+            {
+                "tags": {
+                    "value": [tag_id],
+                    "modifier": "INCLUDES",
+                    "depth": 0,
+                }
+            },
+            filter={"page": page, "per_page": per_page},
+            fragment=LOCAL_SCENE_NEEDS_MATCH_FRAGMENT,
+        )
+
+    def bulk_update_scene_tags(
+        self, scene_ids: list[str], tag_id: str, mode: str
+    ) -> None:
+        """Apply ADD/REMOVE/SET tag mutation in chunks on the local Stash instance."""
+        if not scene_ids:
+            return
+        for start in range(0, len(scene_ids), LOCAL_SCENES_PER_PAGE):
+            chunk = scene_ids[start : start + LOCAL_SCENES_PER_PAGE]
+            self.local_stash.call_GQL(
+                BULK_SCENE_UPDATE_MUTATION,
+                {
+                    "input": {
+                        "ids": chunk,
+                        "tag_ids": {
+                            "ids": [tag_id],
+                            "mode": mode,
+                        },
+                    }
+                },
             )

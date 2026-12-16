@@ -30,3 +30,7 @@ DEFAULT_IMAGE_FORMAT = 'jpeg'
 # StashDB and TPDB endpoints
 STASHDB_ENDPOINT = "https://stashdb.org/graphql"
 TPDB_ENDPOINT = "https://theporndb.net/graphql"
+
+# Fingerprint matching
+NEEDS_MATCH_TAG_NAME = "cts_needs_match"
+PHASH_MAX_HAMMING_DISTANCE = 4
